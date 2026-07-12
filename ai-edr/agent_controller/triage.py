@@ -9,12 +9,41 @@ LLMは「ここでフィルタされずに残った所見(digest)」だけを見
 from __future__ import annotations
 
 import os
-import re
+import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 import httpx
 
 from schemas import PersistenceEntry, ProcessInfo, Snapshot
+
+# VirusTotal Public API の既定レート制限(4 req/分)を踏まえた、1サイクルあたりの
+# 既定照会上限。config.yaml の triage.max_virustotal_lookups_per_cycle で上書きできる。
+DEFAULT_MAX_VT_LOOKUPS_PER_CYCLE = 4
+# ハッシュ評価結果のキャッシュ有効期間(秒)。同一バイナリを毎サイクル問い合わせないための猶予。
+DEFAULT_VT_CACHE_TTL_SECONDS = 3600
+
+_CACHE_MISS = object()
+# プロセス単位のハッシュ→評価結果キャッシュ。ポーリングサイクルをまたいで保持する
+# (build_digest はモジュールレベルのシングルトン的な使い方を想定しているため、
+# キャッシュもモジュールレベルに置く。呼び出しはメインのポーリングスレッドのみなので
+# ロックは不要)。
+_VT_CACHE: dict[str, tuple[float, int | None]] = {}
+
+
+def _vt_cache_get(sha256: str, ttl_seconds: float):
+    entry = _VT_CACHE.get(sha256)
+    if entry is None:
+        return _CACHE_MISS
+    ts, value = entry
+    if time.time() - ts > ttl_seconds:
+        return _CACHE_MISS
+    return value
+
+
+def _vt_cache_set(sha256: str, value: int | None) -> None:
+    _VT_CACHE[sha256] = (time.time(), value)
+
 
 EXPECTED_PARENTS = {
     "svchost.exe": {"services.exe"},
@@ -23,6 +52,15 @@ EXPECTED_PARENTS = {
     "services.exe": {"wininit.exe"},
     "winlogon.exe": {"smss.exe"},
 }
+
+# OS非依存の「システムディレクトリ」判定。image_pathの形状(先頭が`/`か`X:\`/`X:/`か)で
+# WindowsパスかLinuxパスかを判別し、対応するプレフィックス群と比較する。
+_WINDOWS_SYSTEM_DIR_PREFIXES = ("\\windows\\system32\\", "\\windows\\syswow64\\")
+_LINUX_SYSTEM_DIR_PREFIXES = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/")
+
+# triageの除外条件が受け入れる署名ステータス。Windowsは発行元がMicrosoftと判定できたもの、
+# Linuxはdpkg所有(TrustedOther)であることをシステムディレクトリ配下という条件と併用する。
+_TRUSTED_SIGNATURE_STATUSES = {"TrustedMicrosoft", "TrustedOther"}
 
 
 @dataclass
@@ -50,14 +88,22 @@ class TriageDigest:
 
 
 def _is_trusted_system_binary(p: ProcessInfo) -> bool:
+    """署名済み(TrustedMicrosoft/TrustedOther)かつ既知のシステムディレクトリ配下なら
+    low-riskとして除外してよいと判定する。OS判定はimage_pathの形状で行う
+    (先頭が`\\`か`X:\\`ならWindows、`/`ならLinuxのパスとみなす)。
+    """
+    if p.signature_status.value not in _TRUSTED_SIGNATURE_STATUSES:
+        return False
     lower_path = p.image_path.lower()
-    return (
-        p.signature_status.value == "TrustedMicrosoft"
-        and ("\\windows\\system32\\" in lower_path or "\\windows\\syswow64\\" in lower_path)
-    )
+    if lower_path.startswith("/"):
+        return lower_path.startswith(_LINUX_SYSTEM_DIR_PREFIXES)
+    return any(prefix in lower_path for prefix in _WINDOWS_SYSTEM_DIR_PREFIXES)
 
 
 def _check_parent_child_anomaly(p: ProcessInfo, by_pid: dict[int, ProcessInfo]) -> list[str]:
+    # EXPECTED_PARENTS のキーはすべてWindowsプロセス名(*.exe)。Linuxのプロセス名
+    # (/proc/[pid]/comm由来、拡張子なし)はここに一致しないため、この関数はLinuxでは
+    # 自然にno-opになる(=明示的なOS分岐は不要)。
     reasons = []
     expected = EXPECTED_PARENTS.get(p.name.lower())
     if expected:
@@ -78,9 +124,26 @@ def _check_signature(p: ProcessInfo) -> list[str]:
     return reasons
 
 
-def _vt_lookup(sha256: str, api_key: str) -> int | None:
+def _check_command_line(p: ProcessInfo, patterns: list[str]) -> list[str]:
+    """難読化・エンコード・不可視ウィンドウ化等の兆候をプロセスのcommand_lineからも検知する。
+    永続化エントリのcommandには既に同じpatternsを適用しているが(P2-1指摘)、
+    プロセス側のcommand_line(Linuxは/proc/[pid]/cmdlineから取得済み)には
+    一切マッチさせていなかったため、こちらにも同じ判定を通す。
+    """
+    if not p.command_line:
+        return []
+    lower_cmd = p.command_line.lower()
+    matched = [pat for pat in patterns if pat.lower() in lower_cmd]
+    if not matched:
+        return []
+    return [f"suspicious command_line pattern matched: {pat}" for pat in matched]
+
+
+def _vt_lookup(sha256: str, api_key: str) -> tuple[int | None, bool]:
     """VirusTotal Public API (無料枠) でハッシュ評価を取得する。
-    未設定/レート制限/エラー時は None を返し、判断はLLMと他のシグナルに委ねる。
+    戻り値は (malicious_count, rate_limited)。未設定/エラー時は (None, False)、
+    429(レート制限)時は (None, True) を返し、呼び出し側はそのサイクル内の残り照会を
+    即座に打ち切る材料にする。
     """
     try:
         resp = httpx.get(
@@ -88,35 +151,56 @@ def _vt_lookup(sha256: str, api_key: str) -> int | None:
             headers={"x-apikey": api_key},
             timeout=10.0,
         )
+        if resp.status_code == 429:
+            return None, True
         if resp.status_code != 200:
-            return None
+            return None, False
         stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
-        return int(stats.get("malicious", 0)) + int(stats.get("suspicious", 0))
+        return int(stats.get("malicious", 0)) + int(stats.get("suspicious", 0)), False
     except Exception:
-        return None
+        return None, False
 
 
-def build_digest(snapshot: Snapshot, config: dict) -> TriageDigest:
+def build_digest(
+    snapshot: Snapshot,
+    config: dict,
+    vt_lookup_fn: Callable[[str, str], tuple[int | None, bool]] = _vt_lookup,
+) -> TriageDigest:
     triage_cfg = config.get("triage", {})
     trust_signed = triage_cfg.get("trust_signed_microsoft_system_binaries", True)
     patterns = triage_cfg.get("suspicious_command_line_patterns", [])
     vt_enabled = triage_cfg.get("enable_virustotal_lookup", True)
     vt_api_key = os.environ.get("VIRUSTOTAL_API_KEY", "") if vt_enabled else ""
+    max_vt_lookups = triage_cfg.get("max_virustotal_lookups_per_cycle", DEFAULT_MAX_VT_LOOKUPS_PER_CYCLE)
+    vt_cache_ttl = triage_cfg.get("virustotal_cache_ttl_seconds", DEFAULT_VT_CACHE_TTL_SECONDS)
 
     by_pid = {p.pid: p for p in snapshot.processes}
 
     suspicious_processes: list[ProcessFinding] = []
     low_risk_count = 0
+    vt_lookups_used = 0
+    vt_rate_limited = False
 
     for p in snapshot.processes:
         if trust_signed and _is_trusted_system_binary(p):
             low_risk_count += 1
             continue
 
-        reasons = _check_signature(p) + _check_parent_child_anomaly(p, by_pid)
+        reasons = _check_signature(p) + _check_parent_child_anomaly(p, by_pid) + _check_command_line(p, patterns)
         vt_count = None
-        if vt_api_key and p.sha256:
-            vt_count = _vt_lookup(p.sha256, vt_api_key)
+        # VT照会は「決定論シグナルで既に疑わしいと分かっているもの」だけに限定し、
+        # 1サイクルあたりの照会数にも上限を設ける(VT Public APIの4req/分制限対策)。
+        # まずキャッシュを見て、ヒットすればネットワークを叩かない。
+        if reasons and vt_api_key and p.sha256:
+            cached = _vt_cache_get(p.sha256, vt_cache_ttl)
+            if cached is not _CACHE_MISS:
+                vt_count = cached
+            elif not vt_rate_limited and vt_lookups_used < max_vt_lookups:
+                vt_lookups_used += 1
+                vt_count, rate_limited = vt_lookup_fn(p.sha256, vt_api_key)
+                _vt_cache_set(p.sha256, vt_count)
+                if rate_limited:
+                    vt_rate_limited = True
             if vt_count:
                 reasons.append(f"virustotal: {vt_count} engines flagged this hash as malicious/suspicious")
 

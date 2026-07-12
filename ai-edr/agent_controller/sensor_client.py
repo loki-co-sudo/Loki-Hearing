@@ -12,8 +12,16 @@ from schemas import ExecuteResult, Snapshot
 
 
 def _default_token_path() -> Path:
-    local_app_data = os.environ.get("LOCALAPPDATA", ".")
-    return Path(local_app_data) / "ai-edr" / "token"
+    """sensor_actuator/src/platform.rs の state_dir() と対応するパス解決。
+    Windows: %LOCALAPPDATA%\\ai-edr\\token / Linux: /var/lib/ai-edr/token
+    (Linuxはサービスがroot/sudoで動く前提のため固定パスを使う。P1-2でグループ限定の
+    読み取り権限に絞ったため、agent_controllerの実行ユーザーは`ai-edr`グループに
+    所属している必要がある)。
+    """
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", ".")
+        return Path(local_app_data) / "ai-edr" / "token"
+    return Path("/var/lib/ai-edr/token")
 
 
 def load_token() -> str:

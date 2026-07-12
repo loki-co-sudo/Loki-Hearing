@@ -16,7 +16,12 @@ tests/             Windows無しで安全ゲートを検証する結合テスト
 
 - プロセスツリー・永続化ポイント(Windows: Runキー / Linux: systemd・cron・rc.local・XDG autostart)・
   ネットワーク接続・セキュリティイベントログを収集し、署名検証やハッシュ評価で機械的に一次選別した上で
-  LLMに「疑わしい所見」だけを渡す。
+  LLMに「疑わしい所見」だけを渡す。署名済み(Windows: Microsoft/その他正規発行元、Linux: dpkg等
+  パッケージ管理下)かつシステムディレクトリ配下のプロセスは、この時点でLLMに送らず除外する
+  (`low_risk_process_count_excluded`)。プロセスのコマンドライン(Linux: `/proc/[pid]/cmdline`)にも
+  難読化パターンの検知を適用し、digestに含める件数にも上限を設けている。
+- system_prompt(LLMへの指示文)はWindows/Linux両対応の内容になっており、実行時に検知したOS種別を
+  動的に追記する(`main.py::detected_os_label`)。
 - LLMの判断は自律レベル(`observe`/`suggest`/`auto_safe`/`full_auto`)によってゲートされ、
   既定(`auto_safe`)では **suspend(一時停止)・quarantine(隔離)のみ自動実行**、
   **kill・永続化削除は人間承認が必須**。人間承認が必要なアクションはGUIの「承認待ちアクション」に
@@ -28,6 +33,9 @@ tests/             Windows無しで安全ゲートを検証する結合テスト
 - 破壊的操作には自動バックアップ(Windows: レジストリ値のエクスポート、Linux: 該当ファイル/行の
   JSONバックアップ。隔離はいずれもファイル移動のみで削除しない)。
 - サーキットブレーカーで暴走(短時間の大量アクション)を検知したら停止し人間確認を要求する。
+- GUI向け制御API(`control_api.py`)もLayer1と同様にBearerトークン認証を要求する。loopback bind
+  だけでは同一ホストの他ユーザー/他プロセスからの承認/却下を防げないため、GUIだけが知り得る
+  トークンファイルを要求する多層防御になっている。
 - 使用するAIモデルは、OpenRouterの全モデル一覧から**プロバイダー(OpenAI/Anthropic/Google/Meta等)×
   シリーズ単位で自動的に「現時点の最新モデル」を検出**し、対話式ウィザードで選ぶだけでよい
   (モデルIDを手入力する必要はない)。新しいモデルが出たら、次回の自動チェック時に
@@ -68,6 +76,10 @@ Rust未インストールなら [rust-lang.org](https://www.rust-lang.org/tools/
    sudoのパスワード入力が必要)
 3. 以後、PCを使うときは `sensor_actuator/run_as_root.sh` を実行してセンサーを起動
    (root権限が必須。sudoのパスワード入力が必要。ターミナルは開いたままにしておく)
+   - 初回起動時に`ai-edr`グループを自動作成し、`sudo`を実行した本来のユーザーをそのグループに
+     追加します(Layer1↔Layer2間のトークンファイルを`0o640`+グループ限定で読めるようにするため)。
+     **グループ追加はOSの新しいログインセッションから反映されるため、初回はPCに再ログイン
+     (またはターミナルを開き直す)してからLayer2を起動してください。**
 
 ### 2. Layer2/3(エージェント本体)をセットアップする
 
@@ -105,6 +117,9 @@ OPENROUTER_API_KEY=(https://openrouter.ai/ で取得したキー)
 `gui/` に、状態確認・監査ログ閲覧・承認待ちアクションの承認/却下ができる
 Tauri製デスクトップGUIがある。agent_controllerが公開する制御API(`control_api`、既定
 `127.0.0.1:8766`)だけを叩く薄いクライアントで、sensor_actuatorやLLMには直接触れない。
+control_apiはBearerトークン認証を要求するが、GUIはagent_controllerが書き出したトークンファイル
+(Windows: `%LOCALAPPDATA%\ai-edr\control_token`、Linux: `~/.local/state/ai-edr/control_token`。
+`$XDG_STATE_HOME`が設定されていればそちらを優先)を自動的に読み込むため、手動設定は不要。
 
 ### 初回準備(Linux)
 
@@ -131,10 +146,10 @@ agent_controllerを先に起動しておくとGUIが状態を表示できる(GUI
 接続できない旨が表示される)。
 
 > **開発環境での検証状況について**: このリポジトリはLinux開発機で作成しているが、
-> 開発機にsudo権限が無くTauriのビルドに必要なシステムライブラリ(pkg-config、
-> webkit2gtk-4.1-dev等)を導入できなかったため、GUIのRust側は`cargo check`レベルの
-> 検証(依存クレートの解決までは成功)に留まっている。上記コマンドでシステムライブラリを
-> 導入した環境で実際に`./dev.sh`を実行して動作確認することを推奨する。
+> 開発機にTauriのビルドに必要なシステムライブラリ(pkg-config、webkit2gtk-4.1-dev等)が
+> 未導入のため、GUIのRust側は`cargo check`レベルの検証(依存クレートの解決までは成功)に
+> 留まっている。上記コマンドでシステムライブラリを導入した環境で実際に`./dev.sh`を
+> 実行して動作確認することを推奨する。
 
 ## 使用するAIモデルの選び方・自動更新の仕組み
 
@@ -162,7 +177,7 @@ Windowsは `agent_controller\refresh_models.bat`、Linuxは `agent_controller/re
 
 Layer1と同じJSON契約を話すモックサーバー(`agent_controller/mock_backend/mock_server.py`)を使い、
 LLMもスクリプト化した固定応答に差し替えて、以下を実際にHTTPで結合テストしている
-(`python3 -m unittest discover -s tests -v` で実行可能・全16件成功確認済み):
+(`python3 -m unittest discover -s tests -v` で実行可能):
 
 - 保護PID(`System`, pid=4)を`kill_tree`しようとすると安全層に拒否される
 - `auto_safe`レベルでは`suspend_process`は自動実行され、`kill_tree`は人間承認待ちになる
@@ -170,7 +185,12 @@ LLMもスクリプト化した固定応答に差し替えて、以下を実際�
 - `model_catalog.py`のプロバイダー/シリーズ判定・最新モデル選定・フォールバック挙動
   (固定のサンプルデータのみ使用。ネットワーク/OpenRouterには依存しない)
 - GUI向け制御API(`control_api.py`)の承認/却下エンドポイントと`pending_queue.py`の
-  永続化キューの読み書き
+  永続化キューの読み書き(Bearerトークン認証の有無による401判定も含む)
+- `triage.py`の決定論的除外(署名済み・システムディレクトリ配下のWindows/Linux両ケース)・
+  command_lineの難読化パターン検知・VirusTotal照会のサイクル上限/キャッシュ/レート制限対応
+- `main.py::digest_to_user_message`のプロセス件数上限・重要度ソート・command_line切り詰め
+- `contract.rs`(Rust)とPydanticスキーマ・mock_backendの間でフィールドがズレていないかの
+  スキーマ・ドリフト検知
 
 なお、Linux版のsensor_actuator自体(`cargo test`)は実プロセスの`/proc`を使って
 プロセス一覧・永続化・ネットワーク接続の収集がpanicせず動くことをこのリポジトリの
@@ -211,6 +231,12 @@ cargo build --release
 - 起動時に `127.0.0.1:8765` へのループバックHTTPサーバーが立ち上がり、認証トークンが
   Windowsでは `%LOCALAPPDATA%\ai-edr\token`、Linuxでは `/var/lib/ai-edr/token` に
   書き出される(agent_controllerが自動で読み込む)。
+  Linuxではトークンファイルを`0o640`+専用グループ(`ai-edr`)所有に絞っている
+  (以前は`0o644`でworld-readableだったが、同一ホストの他ユーザーがroot権限で動く
+  actuator APIのトークンを読めてしまう問題があったため)。初回起動時に`groupadd`/`usermod`で
+  グループ作成・`SUDO_USER`の追加を試みるが、失敗した場合は起動ログの警告に従って
+  手動で`sudo groupadd ai-edr && sudo usermod -aG ai-edr <ユーザー名>`を実行し、
+  再ログイン後にサービスを起動し直すこと。
 
 ## 開発者向け: 無料枠モデルの弱点への対処
 
@@ -225,22 +251,37 @@ cargo build --release
 
 - スケジュールタスク・サービス・WMIイベントサブスクリプション等、Runキー以外の永続化ポイントは
   `sensor_actuator/src/sensors/persistence.rs` に拡張ポイントとしてコメントを残している。
-- プロセスのコマンドライン全体の取得(Windowsは現状空文字)は `NtQueryInformationProcess` か
-  WMI(`Win32_Process.CommandLine`)経由での実装が必要(Linuxは`/proc/[pid]/cmdline`から取得済み)。
+- プロセスのコマンドライン全体の取得は、Linuxは`/proc/[pid]/cmdline`から取得済みで
+  `triage.py`の難読化パターン検知にも使われる。Windowsは現状空文字のままで、
+  `NtQueryInformationProcess`かWMI(`Win32_Process.CommandLine`)経由での実装が必要
+  (拡張ポイント)。
 - イベントログのXML構造化パース(Windowsは現状XML全文をLLMに渡している)はLayer2側で
   `xml.etree.ElementTree` を使って要約すると、更にトークン消費を削減できる。
 - 「シリーズ」判定はモデルIDの命名規則からのヒューリスティックであり、完璧な分類ではない
   (`agent_controller/model_catalog.py` の `_extract_series` を参照)。
+- **Windowsの署名検証**は`WinVerifyTrust`で真偽を判定した後、証明書チェーンから発行元の
+  表示名を取得し、"Microsoft"を含むものは`TrustedMicrosoft`、それ以外の有効署名は
+  `TrustedOther`として区別する(`process.rs::verify_signature`/`extract_signer_subject`)。
+  発行元の厳密な判定(証明書チェーンの信頼ルート検証等)までは行わない簡易実装であり、
+  低リスク除外の判定材料としては十分だが、完全なコードサイニング検証ではない点に注意。
 - **Linuxの署名検証**は、Windowsの`WinVerifyTrust`(Authenticode署名検証)に相当する仕組みが
   Linuxには無いため、`dpkg`のファイル所有権情報(`/var/lib/dpkg/info/*.list`)でそのバイナリが
   既知パッケージ由来かどうかのみを確認している。`dpkg -V`によるインストール後の改ざん検知は、
   プロセス数分実行すると監視間隔に収まらないほど重いため非対応(拡張ポイント)。
   RPM系ディストリビューションへの対応も同様の理由で未実装。
-- **Linuxのファイルハッシュ計算**は、ネットワークマウントやセキュリティ監視ツールの介入等で
+- **ファイルハッシュ計算**は、ネットワークマウントやセキュリティ監視ツールの介入等で
   読み取りが異常に遅延・停止するケースに備え、1ファイルあたり最大5秒でタイムアウトし、
   タイムアウトした場合はハッシュ無し(`sha256: null`)として処理を続ける
-  (`sensor_actuator/src/sensors/process.rs`)。同一バイナリを複数プロセスが指す場合は
+  (`sensor_actuator/src/sensors/process.rs`)。タイムアウトしたスレッドはデタッチされ、
+  詰まったI/Oを抱えたまま単独で終了するに任せるが、同時に存在しうるそうしたスレッド数には
+  上限(既定8、`HashThreadPermit`)を設けており、詰まりが多発してもスレッド/FDが
+  無制限に積み上がることはない。Linuxでは同一バイナリを複数プロセスが指す場合、
   1回のスナップショット取得につき1回だけ計算する。
+- **VirusTotal照会**は無料枠のレート制限(4 req/分)に対応するため、1サイクルあたりの
+  照会数に上限(既定4、`triage.max_virustotal_lookups_per_cycle`)を設け、既に決定論シグナルで
+  疑わしいと分かっているプロセスのみを対象にする。同一ハッシュの結果は既定1時間
+  (`triage.virustotal_cache_ttl_seconds`)メモリキャッシュし、429(レート制限)を受け取ったら
+  そのサイクルの残り照会を即座に打ち切る。
 - **Linuxの永続化削除**(`remove_persistence`)のうち、cron/rc.localは「値の名前」に相当する
   概念が無いため、`name`フィールドに`"ファイルパス::行内容"`形式の文字列を使う契約になっている
   (`sensor_actuator/src/sensors/persistence.rs`と`registry_ctl.rs`を参照)。

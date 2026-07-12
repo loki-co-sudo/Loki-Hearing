@@ -20,10 +20,10 @@
 │  - audit.py: 全判断・全アクションを追記専用ログに記録            │
 │  - pending_queue.py: 人間承認待ちアクションをJSONファイルで永続化 │
 │  - control_api.py: GUI向けのループバック限定API(状態/承認待ち/  │
-│                     監査ログ閲覧・承認/却下)                    │
+│                     監査ログ閲覧・承認/却下。Bearerトークン認証) │
 └───────────────▲─────────────────────────┬─────────┬───────────┘
-                │ センサーJSON              │         │ HTTP (control_api)
-                │ (ローカルループバックHTTP + トークン認証) │
+                │ センサーJSON              │         │ HTTP (control_api、
+                │ (ローカルループバックHTTP + トークン認証) │  Bearerトークン認証)
 ┌───────────────┴─────────────────────────▼───┐     ┌▼──────────────┐
 │ LAYER 1: センサー & アクチュエーター (Rust)   │     │ GUI (任意)     │
 │  Windows: 管理者権限 / Linux: root権限        │     │ Tauriデスクトップ│
@@ -51,16 +51,25 @@
 | 7 | Layer1の実装言語をC++ではなくRust化。Windows/Linux共通コードと`#[cfg(windows)]`/`#[cfg(target_os = "linux")]`によるOS別実装に構造化。 | 管理者/root権限で動く攻撃対象領域の広いコードなので、メモリ安全性(バッファオーバーラン等の排除)を優先。1つのコードベースで両OSに対応することで安全ロジック(safety.rs)を共有できる。 |
 | 8 | OpenRouterの無料モデル(`:free`)を使う前提で、Pydanticによる厳格なJSON Schema検証+不正出力時のリトライ(最大2回)、それでも失敗したら「何もしない」に安全側フォールバック。 | 無料モデルはfunction calling/JSON出力の安定性が有償モデルより低く、レート制限も厳しい。エージェントが壊れた出力をそのままアクチュエーターに渡すと危険なため、境界で必ず検証する。 |
 | 9 | 人間承認待ちアクションをメモリ上だけでなくJSONファイル(`pending_queue.py`)に永続化し、GUI(別プロセス)から`control_api.py`経由で承認/却下できるようにした。 | 承認/却下は本来人間が別画面・別プロセス(GUI)から行いたい操作であり、agent_controller本体のポーリングループのメモリ内に留めると外部から手が届かない。ファイル永続化により、エージェント再起動を跨いでも承認待ち内容が失われない。 |
+| 10 | `control_api.py`にもLayer1と同様のBearerトークン認証を追加(`control_token.py`)。GUIはトークンファイルを読んで`Authorization`ヘッダに付与する。 | loopback bindだけでは「同一ホストの他ユーザー/他プロセス」からの承認/却下操作(=破壊的操作の実行)を防げないため(2026-07-12レビュー P1-1)。 |
+| 11 | Windows側の署名検証(`process.rs::verify_signature`)で、WinVerifyTrust成功後に証明書チェーンから発行元サブジェクト名まで取得し、Microsoft署名は`TrustedMicrosoft`、それ以外の有効署名は`TrustedOther`を返すようにした。`triage.py`の低リスク除外条件もOS非依存(署名ステータス×システムディレクトリ配下)に書き換えた。 | 従来はWindowsで常に`TrustedOther`を返し、Linuxはexclusion条件がWindowsパスのみを見ていたため、決定論的トリアージ(改善#2)が両OSで実質0件除外という設計と実装の乖離があった(2026-07-12レビュー P0-1)。 |
 
 ## Layer間のIPC
 
 - Rust側(Layer1)はローカルループバック(`127.0.0.1:8765`)のみでHTTPサーバーを起動し、起動時にランダムな
   Bearerトークンを生成してファイル(Windows: `%LOCALAPPDATA%\ai-edr\token`、
-  Linux: `/var/lib/ai-edr/token`)に書き出す。
+  Linux: `/var/lib/ai-edr/token`、所有グループ`ai-edr`のみ読み取り可能な`0o640`)に書き出す。
 - Python側(Layer2)はそのトークンを読み込んでHTTPリクエストのAuthorizationヘッダに付与する
-  (`sensor_client.py`)。
+  (`sensor_client.py`)。Linuxでagent_controllerを動かすユーザーは`ai-edr`グループに
+  所属している必要がある(`run_as_root.sh`初回実行時に自動的にグループ作成・
+  `SUDO_USER`の追加を試みるが、反映には再ログインが必要)。
 - Layer2自身も`control_api.py`でループバック(既定`127.0.0.1:8766`)にHTTPサーバーを立て、
-  GUIはそこだけを叩く。Layer1・LLMには直接触れない。
+  GUIはそこだけを叩く。Layer1・LLMには直接触れない。こちらも起動のたびにランダムな
+  Bearerトークンを生成してファイル(Windows: `%LOCALAPPDATA%\ai-edr\control_token`、
+  Linux: `$XDG_STATE_HOME/ai-edr/control_token`、既定`~/.local/state/ai-edr/control_token`、
+  所有者のみ読み書き可能な`0o600`)に書き出す(`control_token.py`)。GUIは同じ規則で
+  パスを解決してファイルを読み、`Authorization`ヘッダを付与する。loopback bindだけでは
+  同一ホストの他ユーザー/他プロセスからの承認/却下を防げないための多層防御。
 - いずれも外部ネットワークからは疎通不可(ファイアウォールルールに依らずbindアドレスで担保)。
 
 ## JSON契約(詳細は `agent_controller/mock_backend/mock_server.py` と `sensor_actuator/src/contract.rs` に実装として存在。両者は同じスキーマを共有)
@@ -71,13 +80,20 @@ Layer1が現在のプロセス・永続化・ネットワーク・イベント�
 ### POST /actuators/execute
 ```json
 {
-  "action": "suspend_process | kill_tree | quarantine_file | remove_persistence",
-  "target": { "pid": 1234, "image_path": "C:\\Users\\...\\evil.exe" },
+  "action": {
+    "action": "suspend_process",
+    "pid": 1234,
+    "image_path": "C:\\Users\\...\\evil.exe"
+  },
   "evidence_snapshot_id": "2026-07-12T10:00:00Z-000123",
   "reason": "LLMの判断根拠(監査ログ用、実行可否には影響しない)"
 }
 ```
-- `evidence_snapshot_id` は直前にLayer2が取得したセンサースナップショットのIDで、Layer1はこのIDのスナップショットに実在するPID/パスと`target`が一致するかを再検証してから実行する(不一致なら拒否)。
+- `action`は`#[serde(tag = "action", rename_all = "snake_case")]`によりフラット化されたJSONで、
+  `action`フィールドの値(`suspend_process`/`resume_process`/`kill_tree`/`quarantine_file`/
+  `remove_persistence`)ごとに残りのフィールド(`pid`/`image_path`/`path`/`source`/`name`等)が
+  変わる(詳細は`sensor_actuator/src/contract.rs`の`ActuatorAction`と`schemas.py`を参照)。
+- `evidence_snapshot_id` は直前にLayer2が取得したセンサースナップショットのIDで、Layer1はこのIDのスナップショットに実在するPID/パスと`action`内のpid/image_path/path等が一致するかを再検証してから実行する(不一致なら拒否)。
 - 応答には実行結果と、破壊的操作の場合はバックアップ先パスを含める。
 - `remove_persistence`のLinux実装では、`source`は永続化の種類・スコープ
   (`systemd:system`/`systemd:user`/`cron:system`/`cron:user`/`rc.local`/
@@ -85,6 +101,9 @@ Layer1が現在のプロセス・永続化・ネットワーク・イベント�
   `"ファイルパス::行内容"`形式(値の名前という概念が無いため、行内容自体を識別子に使う)。
 
 ### 制御API(Layer2自身、`control_api.py`。GUI専用でLayer1とは無関係)
+
+全エンドポイントがBearerトークン認証必須(`Authorization: Bearer <control_token>`が無い/
+一致しないリクエストは401)。
 
 | メソッド/パス | 用途 |
 |---|---|
@@ -134,6 +153,13 @@ pub fn collect() -> Vec<...> {
 - Linuxの署名検証は`dpkg`のファイル所有権情報(`/var/lib/dpkg/info/*.list`)を使い、
   プロセス数分の`dpkg`サブプロセス起動を避けるため1回のスナップショット取得につき
   1度だけインデックスを構築する(詳細はREADME.mdの既知の制約を参照)。
+- Windowsの署名検証は`WinVerifyTrust`で真偽を判定した後、`WTHelperProvDataFromStateData`→
+  `WTHelperGetProvSignerFromChain`→`CertGetNameStringW`で証明書チェーンから発行元の
+  表示名を取得し、"Microsoft"を含むかどうかで`TrustedMicrosoft`/`TrustedOther`を判定する
+  (`process.rs::extract_signer_subject`)。
+- ファイルハッシュ計算(`process.rs::hash_file`)はI/Oが詰まった場合に備え別スレッド+
+  タイムアウトで実行するが、タイムアウトしてデタッチされたスレッドが際限なく積み上がらないよう
+  `HashThreadPermit`で同時稼働数の上限(既定8)を設けている。
 
 ## 技術スタック(無料前提)
 

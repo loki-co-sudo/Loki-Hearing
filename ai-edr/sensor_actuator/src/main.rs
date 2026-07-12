@@ -34,17 +34,69 @@ fn token_file_path() -> std::path::PathBuf {
     dir.join("token")
 }
 
-/// Linuxではサービスをroot(sudo)で動かす一方、agent_controllerは非rootユーザーで
-/// 動くのが通常構成のため、トークンファイルだけは所有者以外にも読めるようにする
-/// (loopback bindが主たる認証境界であり、これは多層防御の一枚に過ぎない)。
+/// トークンファイルの読み取り専用グループ名。agent_controllerは非rootユーザーで動くのが
+/// 通常構成(このサービス自体はroot/sudoで動く)なので、0o644(world-readable)で
+/// 妥協するのではなく専用グループに限定して読めるようにする(レビュー指摘 P1-2)。
 #[cfg(unix)]
-fn relax_token_permissions(path: &std::path::Path) {
+const TOKEN_GROUP_NAME: &str = "ai-edr";
+
+/// 'ai-edr' グループを(無ければ)作成し、トークンファイルの所有グループをそこに変更した上で
+/// 0o640(所有者rw + グループr)に絞る。root(sudo)で動いている前提を利用して、
+/// sudoを実行した本来のユーザー(SUDO_USER)を自動的にそのグループへ追加する
+/// (次回ログインからはagent_controllerがトークンを読めるようになる)。
+/// グループ作成/chownに失敗した場合は警告ログを出すのみで処理は継続する
+/// (loopback bindが主たる認証境界であり、トークンはあくまで多層防御の一枚のため)。
+#[cfg(unix)]
+fn secure_token_permissions(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+
+    let _ = std::process::Command::new("groupadd").args(["-f", TOKEN_GROUP_NAME]).status();
+    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+        let _ = std::process::Command::new("usermod").args(["-aG", TOKEN_GROUP_NAME, &sudo_user]).status();
+    }
+
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640));
+
+    match lookup_group_gid(TOKEN_GROUP_NAME) {
+        Some(gid) => {
+            if let Ok(path_c) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+                let result = unsafe { libc::chown(path_c.as_ptr(), u32::MAX, gid) };
+                if result != 0 {
+                    log::warn!(
+                        "トークンファイルのグループ変更に失敗しました({:?}); \
+                         `sudo usermod -aG {} <agent_controllerを動かすユーザー>` を実行し再ログインしてください。",
+                        path, TOKEN_GROUP_NAME
+                    );
+                }
+            }
+        }
+        None => {
+            log::warn!(
+                "'{}' グループの解決に失敗しました。トークンは所有者(root)のみ読める状態です。\
+                 `sudo groupadd {} && sudo usermod -aG {} <agent_controllerを動かすユーザー>` を実行し、\
+                 再ログイン後にもう一度このサービスを起動し直してください。",
+                TOKEN_GROUP_NAME, TOKEN_GROUP_NAME, TOKEN_GROUP_NAME
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lookup_group_gid(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    unsafe {
+        let grp = libc::getgrnam(cname.as_ptr());
+        if grp.is_null() {
+            None
+        } else {
+            Some((*grp).gr_gid)
+        }
+    }
 }
 
 #[cfg(not(unix))]
-fn relax_token_permissions(_path: &std::path::Path) {}
+fn secure_token_permissions(_path: &std::path::Path) {}
 
 fn main() {
     env_logger::init();
@@ -53,7 +105,7 @@ fn main() {
     if let Err(e) = std::fs::write(&token_path, &token) {
         log::error!("failed to write token file to {:?}: {e}", token_path);
     } else {
-        relax_token_permissions(&token_path);
+        secure_token_permissions(&token_path);
         log::info!("bearer token written to {:?}", token_path);
     }
 

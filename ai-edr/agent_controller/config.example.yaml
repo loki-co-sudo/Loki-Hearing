@@ -48,11 +48,20 @@ autonomy_level: "auto_safe"
 max_destructive_actions_per_cycle: 5
 
 triage:
-  # 署名済みMicrosoftバイナリでSystem32/SysWOW64配下にあるものは、LLMに詳細を送らず
-  # low_risk として自動的に除外する(トークン節約・ハルシネーション対策)。
+  # 署名済み(Windows: Microsoft/その他正規発行元、Linux: dpkg等パッケージ管理下)かつ
+  # システムディレクトリ配下(Win: System32/SysWOW64、Linux: /usr/bin,/usr/sbin,/bin,/sbin,
+  # /usr/lib,/lib)にあるプロセスは、LLMに詳細を送らず low_risk として自動的に除外する
+  # (トークン節約・ハルシネーション対策)。
   trust_signed_microsoft_system_binaries: true
   # VirusTotal照会を有効化するか(APIキー未設定なら自動的に無効化される)。
   enable_virustotal_lookup: true
+  # VirusTotal Public API(4 req/分)のレート制限対策として、1サイクル(1回のポーリング)
+  # あたりの照会数に上限を設ける。上限に達した、または429(レート制限)を受け取った時点で
+  # そのサイクル内の残りは即座にNone扱いで打ち切る。照会対象も「決定論シグナルで
+  # 既に疑わしいと分かっているプロセス」のみに限定する。
+  max_virustotal_lookups_per_cycle: 4
+  # 同一ハッシュの評価結果をこの秒数だけメモリキャッシュし、サイクルをまたいだ再照会を避ける。
+  virustotal_cache_ttl_seconds: 3600
   suspicious_command_line_patterns:
     - "-enc "
     - "-EncodedCommand"
@@ -63,6 +72,12 @@ triage:
     - "Invoke-Expression"
     - "mshta http"
     - "regsvr32 /i:http"
+
+# LLMに渡すdigestペイロードのサイズ上限(P0-1の除外が効かない状況でも保険として効く)。
+digest:
+  # processes_for_review に含める上限件数。重要度(deterministic_flagsの数・VT検知数)で
+  # ソートした上位N件のみを渡し、切り捨てた件数は additional_processes_not_shown として明示する。
+  max_processes_shown: 40
 
 polling:
   interval_seconds: 30

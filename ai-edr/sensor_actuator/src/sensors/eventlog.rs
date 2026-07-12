@@ -13,7 +13,7 @@ const INTERESTING_EVENT_IDS: &[u32] = &[4688, 4663, 1102, 7045, 4697];
 #[cfg(windows)]
 mod win {
     use super::*;
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PCWSTR;
     use windows::Win32::System::EventLog::{
         EvtClose, EvtNext, EvtQuery, EvtRender, EvtRenderEventXml, EvtQueryChannelPath,
         EvtQueryReverseDirection,
@@ -42,15 +42,18 @@ mod win {
             ) else {
                 return out;
             };
-            let mut events = vec![windows::Win32::System::EventLog::EVT_HANDLE::default(); max_events];
+            // EvtNext は `&mut [isize]` を要求する(EVT_HANDLEはisizeのニュータイプ)。
+            // 受け取った後にEVT_HANDLEへ包み直して以降のAPIに渡す。
+            let mut raw_events: Vec<isize> = vec![0; max_events];
             let mut returned: u32 = 0;
-            if EvtNext(handle, &mut events, 5000, 0, &mut returned).is_ok() {
-                for evt in &events[..returned as usize] {
+            if EvtNext(handle, &mut raw_events, 5000, 0, &mut returned).is_ok() {
+                for &raw in &raw_events[..returned as usize] {
+                    let evt = windows::Win32::System::EventLog::EVT_HANDLE(raw);
                     let mut buffer_used = 0u32;
                     let mut property_count = 0u32;
                     let _ = EvtRender(
                         None,
-                        *evt,
+                        evt,
                         EvtRenderEventXml.0,
                         0,
                         None,
@@ -63,7 +66,7 @@ mod win {
                         let mut count2 = 0u32;
                         if EvtRender(
                             None,
-                            *evt,
+                            evt,
                             EvtRenderEventXml.0,
                             buffer_used,
                             Some(buf.as_mut_ptr() as *mut _),
@@ -83,7 +86,7 @@ mod win {
                             });
                         }
                     }
-                    let _ = EvtClose(*evt);
+                    let _ = EvtClose(evt);
                 }
             }
             let _ = EvtClose(handle);

@@ -15,6 +15,35 @@ const MAX_HASH_FILE_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
 /// ケースがあり得るため、スナップショット取得全体が道連れでハングしないよう上限を設ける。
 const HASH_FILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// タイムアウトしてデタッチされたスレッドも含め、同時に稼働しうるハッシュ計算スレッド数の上限。
+/// 詰まったI/Oを抱えるファイルが同一サイクル内に大量発生しても、スレッド/FDが際限なく
+/// 積み上がらないようにする(P2-3指摘)。単一ワーカースレッド化までは行わないが、
+/// 「無制限に増える」問題はこれで解消する。
+const MAX_CONCURRENT_HASH_THREADS: usize = 8;
+static INFLIGHT_HASH_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// MAX_CONCURRENT_HASH_THREADS を超えないことを保証するRAIIガード。
+/// スレッドへムーブして持たせることで、そのスレッドが(タイムアウト後にデタッチされて
+/// 単独で終了する場合も含め)実際に終了した時点でカウンタが必ずデクリメントされる。
+struct HashThreadPermit;
+
+impl HashThreadPermit {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        if INFLIGHT_HASH_THREADS.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_HASH_THREADS {
+            INFLIGHT_HASH_THREADS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for HashThreadPermit {
+    fn drop(&mut self) {
+        INFLIGHT_HASH_THREADS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn hash_file_sync(image_path: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -40,6 +69,8 @@ fn hash_file_sync(image_path: &str) -> Option<String> {
 /// それでも読み取りが詰まるケースに備え、別スレッドで実行してタイムアウトさせる
 /// (タイムアウトしたスレッドはデタッチされ単独で終了するに任せる。ハッシュ無し(None)の
 /// まま処理を続けた方が、スナップショット全体が停止するより安全という判断)。
+/// 同時に稼働しうるそうしたスレッド数は HashThreadPermit で上限を設けており、
+/// 上限に達している間は新規スレッドを立てずに即座にハッシュ無しとして諦める。
 fn hash_file(image_path: &str) -> Option<String> {
     if image_path.is_empty() {
         return None;
@@ -48,19 +79,44 @@ fn hash_file(image_path: &str) -> Option<String> {
     if !metadata.is_file() || metadata.len() > MAX_HASH_FILE_SIZE_BYTES {
         return None;
     }
+    let permit = HashThreadPermit::acquire()?;
     let path = image_path.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let _permit = permit; // スレッド終了(タイムアウト後の自然終了も含む)時に自動解放される
         let _ = tx.send(hash_file_sync(&path));
     });
     rx.recv_timeout(HASH_FILE_TIMEOUT).ok().flatten()
+}
+
+#[cfg(test)]
+mod hash_permit_tests {
+    use super::*;
+
+    #[test]
+    fn hash_thread_permit_caps_concurrent_holders() {
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HASH_THREADS {
+            permits.push(HashThreadPermit::acquire().expect("should acquire while under the limit"));
+        }
+        assert!(
+            HashThreadPermit::acquire().is_none(),
+            "should reject once MAX_CONCURRENT_HASH_THREADS holders are outstanding"
+        );
+
+        permits.pop();
+        assert!(
+            HashThreadPermit::acquire().is_some(),
+            "should allow acquiring again after a permit is released"
+        );
+    }
 }
 
 #[cfg(windows)]
 mod win {
     use super::*;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
     use windows::Win32::Security::Cryptography::*;
     use windows::Win32::Security::WinTrust::*;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -101,9 +157,57 @@ mod win {
         }
     }
 
+    /// 発行元がMicrosoftを名乗っているかの粗い判定。あくまで triage 側の除外条件
+    /// (`_is_trusted_system_binary`)に渡す一次情報であり、これ単体で信頼するのではなく
+    /// system32/syswow64パスであることと併用する前提。
+    fn is_microsoft_subject(subject: &str) -> bool {
+        subject.to_lowercase().contains("microsoft")
+    }
+
+    /// WinVerifyTrust成功後の状態データから、署名者証明書のサブジェクト表示名(CN相当)を取得する。
+    /// WTHelperProvDataFromStateData -> WTHelperGetProvSignerFromChain -> pasCertChain[0].pCert
+    /// -> CertGetNameStringW という Softpub.h の一般的な作法(WinVerifyTrust自体は真偽値しか
+    /// 返さないため、「誰が署名したか」は別途チェーンをたどって取得する必要がある)。
+    /// 途中のどの段階で失敗しても None を返し、呼び出し側は TrustedOther に丸める。
+    unsafe fn extract_signer_subject(state_data: HANDLE) -> Option<String> {
+        let prov_data = WTHelperProvDataFromStateData(state_data);
+        if prov_data.is_null() {
+            return None;
+        }
+        let signer = WTHelperGetProvSignerFromChain(prov_data, 0, false, 0);
+        if signer.is_null() {
+            return None;
+        }
+        if (*signer).csCertChain == 0 || (*signer).pasCertChain.is_null() {
+            return None;
+        }
+        let cert = (*(*signer).pasCertChain).pCert;
+        if cert.is_null() {
+            return None;
+        }
+        let len = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, None);
+        if len <= 1 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let written = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, Some(&mut buf));
+        if written <= 1 {
+            return None;
+        }
+        let name = wstr(&buf[..written as usize]);
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
     /// WinVerifyTrust によるAuthenticode署名検証。
     /// 戻り値はTRUE/FALSEの二値ではなく「誰が署名しているか」までAIに渡したいので、
-    /// 証明書チェーンからサブジェクト名も取得する(取得失敗時はTrustedOther扱いに丸める)。
+    /// 証明書チェーンからサブジェクト名(発行元表示名)も取得する。
+    /// Microsoft署名なら TrustedMicrosoft、それ以外の有効署名は TrustedOther とし、
+    /// triage.py 側の低リスク除外判定(`signature_status == TrustedMicrosoft` かつ
+    /// system32/syswow64配下)が実際に機能するようにする。
     pub fn verify_signature(image_path: &str) -> (SignatureStatus, Option<String>) {
         if image_path.is_empty() {
             return (SignatureStatus::CheckFailed, None);
@@ -127,16 +231,27 @@ mod win {
                 ..Default::default()
             };
             let mut action_guid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-            let status = WinVerifyTrust(HANDLE::default(), &mut action_guid, &mut trust_data as *mut _ as *mut _);
+            let status = WinVerifyTrust(HWND::default(), &mut action_guid, &mut trust_data as *mut _ as *mut _);
+
+            let result = if status == 0 {
+                // ERROR_SUCCESS: 署名は有効。CLOSEする前に発行元サブジェクトを取得する
+                // (hWVTStateDataはWTD_STATEACTION_CLOSEで破棄されるため、その前に読む必要がある)。
+                match extract_signer_subject(trust_data.hWVTStateData) {
+                    Some(subject) if is_microsoft_subject(&subject) => {
+                        (SignatureStatus::TrustedMicrosoft, Some(subject))
+                    }
+                    Some(subject) => (SignatureStatus::TrustedOther, Some(subject)),
+                    None => (SignatureStatus::TrustedOther, None),
+                }
+            } else {
+                (SignatureStatus::Unsigned, None)
+            };
 
             // 使用後は必ず WTD_STATEACTION_CLOSE で後始末する(リソースリーク防止)。
             trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
-            let _ = WinVerifyTrust(HANDLE::default(), &mut action_guid, &mut trust_data as *mut _ as *mut _);
+            let _ = WinVerifyTrust(HWND::default(), &mut action_guid, &mut trust_data as *mut _ as *mut _);
 
-            match status {
-                0 => (SignatureStatus::TrustedOther, None), // ERROR_SUCCESS: 署名は有効。発行元判定は簡略化
-                _ => (SignatureStatus::Unsigned, None),
-            }
+            result
         }
     }
 

@@ -63,24 +63,43 @@ class ControlApiTest(unittest.TestCase):
         self.sensor = MagicMock()
         self.sensor.execute.return_value = ExecuteResult(ok=True, message="killed pid 123", backup_path=None)
 
-        app = build_app(self.sensor, self.audit, self.queue, self.status)
+        self.token = "test-control-token"
+        app = build_app(self.sensor, self.audit, self.queue, self.status, self.token)
         self.client = TestClient(app)
+        self.auth_headers = {"Authorization": f"Bearer {self.token}"}
 
     def tearDown(self):
         self.pending_path.unlink(missing_ok=True)
         self.audit_path.unlink(missing_ok=True)
 
     def test_status_reflects_shared_state(self):
-        resp = self.client.get("/status")
+        resp = self.client.get("/status", headers=self.auth_headers)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["model_id"], "test-model")
+
+    def test_status_without_token_is_unauthorized(self):
+        resp = self.client.get("/status")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_status_with_wrong_token_is_unauthorized(self):
+        resp = self.client.get("/status", headers={"Authorization": "Bearer wrong-token"})
+        self.assertEqual(resp.status_code, 401)
+
+    def test_approve_without_token_is_unauthorized_and_does_not_execute(self):
+        entry_id = self.queue.add({"action": "kill_tree", "pid": 123, "image_path": "/tmp/evil"}, "reason", "snap-1")
+
+        resp = self.client.post(f"/pending/{entry_id}/approve")
+        self.assertEqual(resp.status_code, 401)
+        self.sensor.execute.assert_not_called()
+        # 未認証リクエストではキューからも消えていないこと(承認されていない)。
+        self.assertEqual(len(self.queue.list()), 1)
 
     def test_approve_executes_action_and_clears_queue(self):
         entry_id = self.queue.add(
             {"action": "kill_tree", "pid": 123, "image_path": "/tmp/evil"}, "confirmed malicious", "snap-42"
         )
 
-        resp = self.client.post(f"/pending/{entry_id}/approve")
+        resp = self.client.post(f"/pending/{entry_id}/approve", headers=self.auth_headers)
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json()["ok"])
 
@@ -93,7 +112,7 @@ class ControlApiTest(unittest.TestCase):
     def test_deny_clears_queue_without_calling_sensor(self):
         entry_id = self.queue.add({"action": "quarantine_file", "path": "/tmp/evil"}, "false positive?", "snap-7")
 
-        resp = self.client.post(f"/pending/{entry_id}/deny")
+        resp = self.client.post(f"/pending/{entry_id}/deny", headers=self.auth_headers)
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json()["ok"])
 
@@ -101,7 +120,7 @@ class ControlApiTest(unittest.TestCase):
         self.assertEqual(self.queue.list(), [])
 
     def test_approve_unknown_id_returns_404(self):
-        resp = self.client.post("/pending/does-not-exist/approve")
+        resp = self.client.post("/pending/does-not-exist/approve", headers=self.auth_headers)
         self.assertEqual(resp.status_code, 404)
 
 

@@ -1,0 +1,120 @@
+"""triage.build_digest の決定論的除外ロジックの単体テスト。
+
+P0-1(レビュー docs/REVIEW-2026-07-12.md)の回帰テスト:
+署名済み・システムディレクトリ配下のプロセスが、Windows/Linux双方で
+digestから除外され、low_risk_process_count に計上されることを検証する。
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(REPO_ROOT / "agent_controller"))
+
+from schemas import ProcessInfo, Snapshot, SignatureStatus  # noqa: E402
+from triage import build_digest  # noqa: E402
+
+
+def _proc(
+    pid: int, name: str, image_path: str, signature_status: str, ppid: int = 1, command_line: str = ""
+) -> ProcessInfo:
+    return ProcessInfo(
+        pid=pid,
+        ppid=ppid,
+        name=name,
+        image_path=image_path,
+        signature_status=SignatureStatus(signature_status),
+        command_line=command_line,
+    )
+
+
+def _snapshot(processes: list[ProcessInfo]) -> Snapshot:
+    return Snapshot(snapshot_id="snap-1", taken_at="2026-07-12T00:00:00Z", processes=processes)
+
+
+def _config(patterns: list[str] | None = None) -> dict:
+    return {
+        "triage": {
+            "trust_signed_microsoft_system_binaries": True,
+            "enable_virustotal_lookup": False,
+            "suspicious_command_line_patterns": patterns or [],
+        }
+    }
+
+
+class TriageExclusionTest(unittest.TestCase):
+    def test_windows_trusted_microsoft_system32_is_excluded(self):
+        snapshot = _snapshot([
+            _proc(500, "services.exe", r"C:\Windows\System32\services.exe", "TrustedMicrosoft"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(digest.low_risk_process_count, 1)
+        self.assertEqual(digest.suspicious_processes, [])
+
+    def test_linux_trusted_other_usr_bin_is_excluded(self):
+        snapshot = _snapshot([
+            _proc(500, "sshd", "/usr/sbin/sshd", "TrustedOther"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(digest.low_risk_process_count, 1)
+        self.assertEqual(digest.suspicious_processes, [])
+
+    def test_linux_trusted_other_outside_system_dir_is_not_excluded(self):
+        snapshot = _snapshot([
+            _proc(500, "evil", "/home/user/evil", "TrustedOther"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(digest.low_risk_process_count, 0)
+        self.assertEqual(len(digest.suspicious_processes), 1)
+
+    def test_unsigned_process_is_not_excluded(self):
+        snapshot = _snapshot([
+            _proc(6666, "svchost.exe", r"C:\Users\Public\svchost.exe", "Unsigned"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(digest.low_risk_process_count, 0)
+        self.assertEqual(len(digest.suspicious_processes), 1)
+        self.assertIn("signature_status=Unsigned", digest.suspicious_processes[0].reasons)
+
+    def test_windows_trusted_other_system32_is_excluded(self):
+        # 署名は有効だがMicrosoft発行元ではないサードパーティのシステムバイナリも、
+        # system32配下にあるなら除外対象になる(レビューの改善方針どおり)。
+        snapshot = _snapshot([
+            _proc(700, "thirdparty.sys", r"C:\Windows\System32\thirdparty.sys", "TrustedOther"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(digest.low_risk_process_count, 1)
+        self.assertEqual(digest.suspicious_processes, [])
+
+    def test_suspicious_command_line_pattern_is_flagged(self):
+        # P2-1: プロセスのcommand_line(永続化のcommandではなく)にも
+        # suspicious_command_line_patterns が適用されること。
+        # (system32配下のTrustedMicrosoftはP0-1の低リスク除外に先に吸収されてしまうため、
+        # ここではあえてsystem32外・未署名のプロセスを使う)
+        snapshot = _snapshot([
+            _proc(
+                6666, "powershell.exe", r"C:\Users\Public\powershell.exe",
+                "Unsigned", command_line="powershell.exe -EncodedCommand JABzAD0A",
+            ),
+        ])
+        config = _config(patterns=["-EncodedCommand"])
+        digest = build_digest(snapshot, config)
+        self.assertEqual(len(digest.suspicious_processes), 1)
+        reasons = digest.suspicious_processes[0].reasons
+        self.assertTrue(any("-EncodedCommand" in r for r in reasons))
+
+    def test_trust_signed_flag_disabled_keeps_everything(self):
+        snapshot = _snapshot([
+            _proc(500, "services.exe", r"C:\Windows\System32\services.exe", "TrustedMicrosoft"),
+        ])
+        config = _config()
+        config["triage"]["trust_signed_microsoft_system_binaries"] = False
+        digest = build_digest(snapshot, config)
+        self.assertEqual(digest.low_risk_process_count, 0)
+        self.assertEqual(len(digest.suspicious_processes), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

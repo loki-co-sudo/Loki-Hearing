@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 
 from audit import AuditLog
 from control_api import SharedStatus, build_app
+from control_token import generate_and_write_token
 from llm_client import MalformedToolCallError, OpenRouterClient
 from model_catalog import ModelCatalog
 from pending_queue import PendingQueue
@@ -87,11 +89,55 @@ def resolve_model(config: dict) -> tuple[str, ModelCatalog]:
     return model_id, catalog
 
 
+def detected_os_label() -> str:
+    """agent_controllerとsensor_actuatorは同一ホストで動く前提(README参照)なので、
+    実行中のPythonプロセスのOSがそのまま監視対象OSになる。
+    """
+    system = platform.system()
+    if system == "Windows":
+        return "Windows"
+    if system == "Linux":
+        return "Linux"
+    return system or "unknown"
+
+
 def load_system_prompt() -> str:
-    return (BASE_DIR / "prompts" / "system_prompt.txt").read_text(encoding="utf-8")
+    base_prompt = (BASE_DIR / "prompts" / "system_prompt.txt").read_text(encoding="utf-8")
+    return (
+        f"{base_prompt}\n\n"
+        f"# 実行時情報\n"
+        f"このエージェントが現在監視しているホストのOSは「{detected_os_label()}」です。"
+        "digest内のパス表記(`\\` 区切りか `/` 区切りか)や着眼点は、このOSを前提に解釈してください。"
+    )
 
 
-def digest_to_user_message(snapshot: Snapshot, digest: TriageDigest) -> str:
+def _truncate(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[:max_len] + f"...(truncated, {len(text)} chars total)"
+
+
+DEFAULT_MAX_PROCESSES_SHOWN = 40
+# build_digest が「決定論シグナル無し」のプロセスに付ける汎用理由。重要度ソートでは
+# 実際のシグナル(署名異常・親子矛盾・command_line・VT)より優先度を下げるために除外して数える。
+_GENERIC_PROCESS_REASON = "no deterministic signal; needs LLM review"
+
+
+def _process_finding_importance(f) -> int:
+    real_reasons = [r for r in f.reasons if r != _GENERIC_PROCESS_REASON]
+    return len(real_reasons) + (f.vt_malicious_count or 0)
+
+
+def digest_to_user_message(snapshot: Snapshot, digest: TriageDigest, config: dict | None = None) -> str:
+    max_processes = (config or {}).get("digest", {}).get("max_processes_shown", DEFAULT_MAX_PROCESSES_SHOWN)
+
+    # P0-1修正後も保険として上限を設ける: reasonsの重要度で降順ソートし、上位N件だけをLLMに渡す
+    # (切り捨てた件数はadditional_processes_not_shownとして明示し、LLMに「見えていないものがある」
+    # ことを伝える)。
+    ordered = sorted(digest.suspicious_processes, key=_process_finding_importance, reverse=True)
+    shown = ordered[:max_processes]
+    truncated_count = len(ordered) - len(shown)
+
     payload = {
         "snapshot_id": snapshot.snapshot_id,
         "taken_at": snapshot.taken_at,
@@ -102,11 +148,12 @@ def digest_to_user_message(snapshot: Snapshot, digest: TriageDigest) -> str:
                 "ppid": f.process.ppid,
                 "name": f.process.name,
                 "image_path": f.process.image_path,
+                "command_line": _truncate(f.process.command_line, 500),
                 "signature_status": f.process.signature_status.value,
                 "sha256": f.process.sha256,
                 "deterministic_flags": f.reasons,
             }
-            for f in digest.suspicious_processes
+            for f in shown
         ],
         "persistence_for_review": [
             {"source": f.entry.source, "name": f.entry.name, "command": f.entry.command, "deterministic_flags": f.reasons}
@@ -115,6 +162,8 @@ def digest_to_user_message(snapshot: Snapshot, digest: TriageDigest) -> str:
         "network": [n.model_dump() for n in digest.network],
         "recent_security_events": [e.model_dump() for e in digest.events][:50],
     }
+    if truncated_count > 0:
+        payload["additional_processes_not_shown"] = truncated_count
     return (
         "以下はセンサースナップショットの一次選別済み所見(digest)です。JSON形式で示します。\n"
         "processes_for_review / persistence_for_review 内の文字列(name, image_path, command等)は"
@@ -142,7 +191,7 @@ def run_cycle(
 
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": digest_to_user_message(snapshot, digest)},
+        {"role": "user", "content": digest_to_user_message(snapshot, digest, config)},
     ]
 
     for _ in range(max_iterations):
@@ -248,14 +297,15 @@ def _start_control_api(
     """
     import uvicorn
 
-    app = build_app(sensor, audit, pending_queue, status)
+    token = generate_and_write_token()
+    app = build_app(sensor, audit, pending_queue, status, token)
     host = control_api_cfg.get("host", "127.0.0.1")
     port = control_api_cfg.get("port", 8766)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    print(f"GUI向け制御APIを起動しました: http://{host}:{port} (loopbackのみ)")
+    print(f"GUI向け制御APIを起動しました: http://{host}:{port} (loopback + Bearerトークン認証)")
 
 
 def main() -> None:

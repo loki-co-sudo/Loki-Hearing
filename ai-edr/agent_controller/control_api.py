@@ -5,6 +5,8 @@ sensor_actuator(Layer1)が公開するAPI(センサー取得・アクチュエ�
 GUIはこのAPIだけを叩き、Layer1やLLMには直接触れない(Layer2が引き続き唯一の意思決定者)。
 
 Layer1と同様127.0.0.1のみでbindし、外部ネットワークからは疎通不可にする。
+それに加え、Bearerトークン認証を要求する(レビュー指摘 P1-1: loopback bindだけでは
+同一ホストの他ユーザー/他プロセスからの承認/却下操作を防げないため)。
 """
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 from audit import AuditLog
@@ -51,8 +53,18 @@ class ApproveDenyResponse(BaseModel):
     message: str
 
 
-def build_app(sensor: SensorClient, audit: AuditLog, pending_queue: PendingQueue, status: SharedStatus) -> FastAPI:
-    app = FastAPI(title="AI-EDR control API")
+def build_app(
+    sensor: SensorClient,
+    audit: AuditLog,
+    pending_queue: PendingQueue,
+    status: SharedStatus,
+    token: str,
+) -> FastAPI:
+    def require_auth(authorization: str | None = Header(default=None)) -> None:
+        if authorization != f"Bearer {token}":
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+    app = FastAPI(title="AI-EDR control API", dependencies=[Depends(require_auth)])
 
     @app.get("/status")
     def get_status() -> dict:
