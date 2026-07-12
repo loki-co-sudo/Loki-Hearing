@@ -1,0 +1,233 @@
+//! ネイティブ層のハード安全弁。LLM/Layer2に何を言われてもここは無条件で従わない。
+//! 「LLMの誤り・プロンプトインジェクションへの最終防波堤」がこのモジュールの唯一の責務。
+
+use crate::contract::{ActuatorAction, Snapshot};
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// OSが起動不能になり得るプロセス名。大文字小文字を無視して比較する。
+/// 意図的に固定リストのみとし、設定ファイルや実行時引数からの上書きは許可しない
+/// (もし上書き可能にすると、その上書き経路自体が攻撃対象になる)。
+#[cfg(windows)]
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "system",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe", // 個別プロセスとしては保護しつつ、なりすまし判定は「経路が異常なsvchost」を
+                   // process.rs 側で別途フラグ立てし、隔離対象はそのフラグ付き個体に限定する運用とする
+];
+
+#[cfg(target_os = "linux")]
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "init",
+    "systemd",
+    "systemd-journald",
+    "systemd-udevd",
+    "systemd-logind",
+    "dbus-daemon",
+    "kthreadd",
+];
+
+#[cfg(not(any(windows, target_os = "linux")))]
+const PROTECTED_PROCESS_NAMES: &[&str] = &[];
+
+#[cfg(windows)]
+const PROTECTED_PATH_PREFIXES: &[&str] = &[
+    r"c:\windows\system32\ntoskrnl.exe",
+    r"c:\windows\system32\smss.exe",
+    r"c:\windows\system32\csrss.exe",
+    r"c:\windows\system32\wininit.exe",
+    r"c:\windows\system32\winlogon.exe",
+    r"c:\windows\system32\services.exe",
+    r"c:\windows\system32\lsass.exe",
+    r"c:\windows\system32\config\",
+];
+
+#[cfg(target_os = "linux")]
+const PROTECTED_PATH_PREFIXES: &[&str] = &[
+    "/sbin/init",
+    "/usr/sbin/init",
+    "/usr/lib/systemd/systemd",
+    "/lib/systemd/systemd",
+    "/etc/shadow",
+    "/etc/passwd",
+];
+
+#[cfg(not(any(windows, target_os = "linux")))]
+const PROTECTED_PATH_PREFIXES: &[&str] = &[];
+
+#[cfg(windows)]
+const PROTECTED_PIDS: &[u32] = &[0, 4]; // Idle, System
+#[cfg(target_os = "linux")]
+const PROTECTED_PIDS: &[u32] = &[0, 1, 2]; // (未使用), init/systemd, kthreadd
+#[cfg(not(any(windows, target_os = "linux")))]
+const PROTECTED_PIDS: &[u32] = &[];
+
+/// remove_persistence が対象にできない、Linuxの中核サービス名(拡張子.service等は
+/// 呼び出し側で比較前に取り除く)。root権限のsystemd永続化(source="systemd:system")
+/// からこれらを消すとOS/ネットワーク/監査そのものが機能しなくなるため、
+/// LLMがどう指示しても拒否する(Windows側のHKLM\...\CurrentVersion保護と同趣旨)。
+#[cfg(target_os = "linux")]
+const PROTECTED_LINUX_SERVICE_NAMES: &[&str] = &[
+    "ssh",
+    "sshd",
+    "cron",
+    "crond",
+    "dbus",
+    "systemd-journald",
+    "systemd-logind",
+    "systemd-udevd",
+    "systemd-networkd",
+    "systemd-resolved",
+    "networkmanager",
+    "network",
+    "polkit",
+];
+
+pub fn is_protected_pid(pid: u32) -> bool {
+    PROTECTED_PIDS.contains(&pid)
+}
+
+pub fn is_protected_name(name: &str) -> bool {
+    let lname = name.to_lowercase();
+    PROTECTED_PROCESS_NAMES.iter().any(|p| *p == lname)
+}
+
+pub fn is_protected_path(path: &str) -> bool {
+    let lpath = path.to_lowercase();
+    PROTECTED_PATH_PREFIXES.iter().any(|p| lpath.starts_with(p))
+}
+
+/// LLM(Layer2)がactionのtargetとして指定したpid/pathが、
+/// 実際に直近のスナップショットに存在する組と一致するかを検証する。
+/// 一致しない場合は「LLMが幻覚を見ているか、データが古い/改ざんされている」とみなし拒否する。
+pub fn revalidate_against_snapshot(action: &ActuatorAction, snapshot: &Snapshot) -> Result<(), String> {
+    match action {
+        ActuatorAction::SuspendProcess { pid, image_path }
+        | ActuatorAction::KillTree { pid, image_path } => {
+            if is_protected_pid(*pid) {
+                return Err(format!("pid {pid} is a protected system pid"));
+            }
+            let found = snapshot
+                .processes
+                .iter()
+                .find(|p| p.pid == *pid)
+                .ok_or_else(|| format!("pid {pid} not present in snapshot {}", snapshot.snapshot_id))?;
+            if found.image_path.to_lowercase() != image_path.to_lowercase() {
+                return Err(format!(
+                    "image_path mismatch for pid {pid}: llm said '{image_path}', snapshot has '{}'",
+                    found.image_path
+                ));
+            }
+            if is_protected_name(&found.name) || is_protected_path(&found.image_path) {
+                return Err(format!("pid {pid} ({}) is a protected process", found.name));
+            }
+            Ok(())
+        }
+        ActuatorAction::ResumeProcess { pid } => {
+            if is_protected_pid(*pid) {
+                return Err(format!("pid {pid} is a protected system pid"));
+            }
+            Ok(())
+        }
+        ActuatorAction::QuarantineFile { path } => {
+            if is_protected_path(path) {
+                return Err(format!("path '{path}' is protected and cannot be quarantined"));
+            }
+            Ok(())
+        }
+        ActuatorAction::RemovePersistence { source, name } => {
+            // HKLM の中核キーそのもの(Runキー配下の個別値ではなく親キー自体)を消させない
+            let lsource = source.to_lowercase();
+            if lsource.ends_with(r"\currentversion") || lsource == r"hklm\system" {
+                return Err(format!("source '{source}' is a protected registry root"));
+            }
+            if is_protected_persistence_target(source, name) {
+                return Err(format!("'{name}' in '{source}' is a protected system service"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// サーキットブレーカー: 直近のウィンドウ内で破壊的アクションが多すぎる場合は
+/// エージェント全体を一時停止させ、人間の確認を要求する。
+pub struct CircuitBreaker {
+    inner: Mutex<CircuitBreakerState>,
+    max_destructive_actions: usize,
+    window: Duration,
+}
+
+struct CircuitBreakerState {
+    timestamps: Vec<Instant>,
+    tripped: bool,
+}
+
+impl CircuitBreaker {
+    pub fn new(max_destructive_actions: usize, window: Duration) -> Self {
+        Self {
+            inner: Mutex::new(CircuitBreakerState { timestamps: Vec::new(), tripped: false }),
+            max_destructive_actions,
+            window,
+        }
+    }
+
+    pub fn is_destructive(action: &ActuatorAction) -> bool {
+        matches!(
+            action,
+            ActuatorAction::KillTree { .. }
+                | ActuatorAction::QuarantineFile { .. }
+                | ActuatorAction::RemovePersistence { .. }
+        )
+    }
+
+    /// 呼ぶたびに破壊的操作を1件記録し、閾値超過なら Err を返してそれ以降の実行を止める。
+    /// 一度 trip したらプロセス再起動(サービス再起動)まで解除しない = 人間の介入を強制する。
+    pub fn record_and_check(&self, action: &ActuatorAction) -> Result<(), String> {
+        if !Self::is_destructive(action) {
+            return Ok(());
+        }
+        let mut state = self.inner.lock().unwrap();
+        if state.tripped {
+            return Err("circuit breaker is tripped; restart the service after human review".into());
+        }
+        let now = Instant::now();
+        state.timestamps.retain(|t| now.duration_since(*t) <= self.window);
+        state.timestamps.push(now);
+        if state.timestamps.len() > self.max_destructive_actions {
+            state.tripped = true;
+            return Err(format!(
+                "circuit breaker tripped: >{} destructive actions within {:?}",
+                self.max_destructive_actions, self.window
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Linux: source="systemd:system" 配下の中核サービスは remove_persistence の対象にできない。
+/// それ以外のプラットフォーム/sourceでは常にfalse(Windows側は上のCurrentVersionチェックで担保)。
+#[cfg(target_os = "linux")]
+fn is_protected_persistence_target(source: &str, name: &str) -> bool {
+    if source.to_lowercase() != "systemd:system" {
+        return false;
+    }
+    let lname = name.to_lowercase();
+    let stripped = lname.strip_suffix(".service").unwrap_or(&lname);
+    PROTECTED_LINUX_SERVICE_NAMES.contains(&stripped)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_protected_persistence_target(_source: &str, _name: &str) -> bool {
+    false
+}
+
+pub fn known_good_hash_allowlist() -> HashSet<String> {
+    // MVP: 空。将来的にNSRL等のサブセットをビルド時にembedする拡張ポイント。
+    HashSet::new()
+}

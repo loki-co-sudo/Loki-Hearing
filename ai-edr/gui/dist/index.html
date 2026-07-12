@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI-EDR Console</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">AI-EDR</span>
+      <span class="brand-sub">Console</span>
+    </div>
+    <div id="status-pill" class="status-pill status-pill--unknown">接続確認中…</div>
+  </header>
+
+  <main>
+    <section class="panel" id="status-panel">
+      <h2>エージェント状態</h2>
+      <dl class="status-grid" id="status-grid">
+        <dt>モデル</dt><dd id="status-model">—</dd>
+        <dt>プロバイダー / シリーズ</dt><dd id="status-provider">—</dd>
+        <dt>自律レベル</dt><dd id="status-autonomy">—</dd>
+        <dt>監視間隔</dt><dd id="status-interval">—</dd>
+        <dt>最終サイクル</dt><dd id="status-last-cycle">—</dd>
+        <dt>実行済みサイクル数</dt><dd id="status-cycles">—</dd>
+      </dl>
+    </section>
+
+    <section class="panel" id="pending-panel">
+      <h2>承認待ちアクション <span id="pending-count" class="badge">0</span></h2>
+      <p class="hint">
+        自律レベルの設定により人間の承認が必要と判断されたアクションです。内容を確認のうえ、
+        承認(実行)または却下(破棄)を選んでください。
+      </p>
+      <ul id="pending-list" class="card-list">
+        <li class="empty-state">承認待ちのアクションはありません。</li>
+      </ul>
+    </section>
+
+    <section class="panel" id="audit-panel">
+      <h2>監査ログ(直近)</h2>
+      <ul id="audit-list" class="audit-list"></ul>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

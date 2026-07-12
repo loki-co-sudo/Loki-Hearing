@@ -1,0 +1,51 @@
+"""全ての判断・全てのアクションを追記専用(append-only)のJSONLログに記録する。
+インシデント後の説明責任(なぜこのプロセスをkillしたか)と、誤判定時のロールバック調査に使う。
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+class AuditLog:
+    def __init__(self, log_path: str):
+        self.path = Path(log_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _write(self, event_type: str, payload: dict) -> None:
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": event_type,
+            **payload,
+        }
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def snapshot_taken(self, snapshot_id: str, process_count: int) -> None:
+        self._write("snapshot_taken", {"snapshot_id": snapshot_id, "process_count": process_count})
+
+    def llm_decision(self, snapshot_id: str, reasoning: str, proposed_actions: list[dict]) -> None:
+        self._write(
+            "llm_decision",
+            {"snapshot_id": snapshot_id, "reasoning": reasoning, "proposed_actions": proposed_actions},
+        )
+
+    def policy_gate(self, action: dict, decision: str, reason: str) -> None:
+        self._write("policy_gate", {"action": action, "decision": decision, "reason": reason})
+
+    def action_executed(self, action: dict, result: dict) -> None:
+        self._write("action_executed", {"action": action, "result": result})
+
+    def pending_approval(self, action: dict, reason: str) -> None:
+        self._write("pending_approval", {"action": action, "reason": reason})
+
+    def pending_resolved(self, action: dict, decision: str, detail: str) -> None:
+        """GUI(control_api.py)経由で人間が承認/却下した結果を記録する。decisionは'approved'/'denied'。"""
+        self._write("pending_resolved", {"action": action, "decision": decision, "detail": detail})
+
+    def circuit_breaker_tripped(self, detail: str) -> None:
+        self._write("circuit_breaker_tripped", {"detail": detail})
+
+    def llm_output_invalid(self, raw_output: str, attempt: int) -> None:
+        self._write("llm_output_invalid", {"raw_output": raw_output[:2000], "attempt": attempt})

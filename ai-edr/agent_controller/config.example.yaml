@@ -1,0 +1,80 @@
+# AI-EDR エージェント設定(コメント付きの完全なリファレンス)。
+#
+# 実際に読み込まれるのは同じフォルダの config.yaml。
+# setup_wizard.py を実行すると、対話で選んだ内容から config.yaml が自動生成される。
+# 手動で設定したい場合は、このファイルを config.yaml としてコピーして編集してもよい。
+
+sensor:
+  base_url: "http://127.0.0.1:8765"
+  request_timeout_seconds: 15
+
+llm:
+  base_url: "https://openrouter.ai/api/v1"
+
+  # モデルは生のモデルID(例: "anthropic/claude-opus-4-1")ではなく
+  # 「プロバイダー」+「シリーズ」の組で指定する。
+  # 実際に使われるモデルIDは起動時に model_catalog.py が
+  # OpenRouterの最新カタログ(GET /models, APIキー不要)から自動解決する。
+  # setup_wizard.py で選ぶと、ここが選んだ内容に自動的に書き換わる。
+  #
+  # provider の例: anthropic, openai, google, meta-llama, mistralai, deepseek, x-ai, qwen ...
+  # series はプロバイダー内のモデルファミリー名(例: claude-opus, gpt, gemini-pro, llama)。
+  # 実際に選べる一覧は `python model_catalog.py` で確認できる。
+  provider: "meta-llama"
+  series: "llama"
+
+  # 上級者向け: 特定のモデルIDに固定したい場合はここに直接指定する。
+  # null以外を設定すると provider/series による自動解決より優先され、
+  # カタログが更新されても切り替わらなくなる。
+  pinned_model_id: null
+
+  temperature: 0.1
+  max_tool_iterations: 8
+  # LLM出力のJSONスキーマ検証に失敗した場合の再試行回数。超えたら安全側(無操作)にフォールバック。
+  max_output_retries: 2
+
+model_catalog:
+  # OpenRouterのモデル一覧を再取得する間隔(時間)。これにより「最新モデル」の判定が
+  # 自動更新される。エージェント起動中もこの間隔ごとにバックグラウンドで再チェックする。
+  refresh_interval_hours: 24
+  cache_path: "./model_catalog_cache.json"
+
+# 自律レベル: observe | suggest | auto_safe | full_auto
+# 既定は auto_safe (隔離・suspendのみ自動、kill/レジストリ削除は人間承認必須)。
+autonomy_level: "auto_safe"
+
+# 1サイクル(1回のsnapshot取得〜LLM判断〜アクション実行)で許容する破壊的アクションの上限。
+# Layer1側のサーキットブレーカーとは別に、Layer2側でも同じ趣旨のガードを掛ける(多層防御)。
+max_destructive_actions_per_cycle: 5
+
+triage:
+  # 署名済みMicrosoftバイナリでSystem32/SysWOW64配下にあるものは、LLMに詳細を送らず
+  # low_risk として自動的に除外する(トークン節約・ハルシネーション対策)。
+  trust_signed_microsoft_system_binaries: true
+  # VirusTotal照会を有効化するか(APIキー未設定なら自動的に無効化される)。
+  enable_virustotal_lookup: true
+  suspicious_command_line_patterns:
+    - "-enc "
+    - "-EncodedCommand"
+    - "FromBase64String"
+    - "-windowstyle hidden"
+    - "-w hidden"
+    - "IEX("
+    - "Invoke-Expression"
+    - "mshta http"
+    - "regsvr32 /i:http"
+
+polling:
+  interval_seconds: 30
+
+audit:
+  log_path: "./ai_edr_audit.log.jsonl"
+
+# GUI(gui/、Tauriアプリ)向けのループバック限定な制御API。
+# ステータス表示・監査ログ閲覧・承認待ちアクションの承認/却下に使う。
+# sensor_actuator(Layer1)のAPIとは別物で、こちらはagent_controller自身の状態を公開する。
+control_api:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8766
+  pending_queue_path: "./pending_approvals.json"

@@ -1,0 +1,49 @@
+# AI-EDR エージェント設定。
+# 各項目の説明は config.example.yaml を参照。
+# setup_wizard.py を実行すると、対話で選んだ内容でこのファイルが自動的に書き換わる。
+
+sensor:
+  base_url: "http://127.0.0.1:8765"
+  request_timeout_seconds: 15
+
+llm:
+  base_url: "https://openrouter.ai/api/v1"
+  provider: "meta-llama"
+  series: "llama"
+  pinned_model_id: null
+  temperature: 0.1
+  max_tool_iterations: 8
+  max_output_retries: 2
+
+model_catalog:
+  refresh_interval_hours: 24
+  cache_path: "./model_catalog_cache.json"
+
+autonomy_level: "auto_safe"
+max_destructive_actions_per_cycle: 5
+
+triage:
+  trust_signed_microsoft_system_binaries: true
+  enable_virustotal_lookup: true
+  suspicious_command_line_patterns:
+    - "-enc "
+    - "-EncodedCommand"
+    - "FromBase64String"
+    - "-windowstyle hidden"
+    - "-w hidden"
+    - "IEX("
+    - "Invoke-Expression"
+    - "mshta http"
+    - "regsvr32 /i:http"
+
+polling:
+  interval_seconds: 30
+
+audit:
+  log_path: "./ai_edr_audit.log.jsonl"
+
+control_api:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8766
+  pending_queue_path: "./pending_approvals.json"

@@ -1,0 +1,25 @@
+# Rust
+/ai-edr/sensor_actuator/target/
+/ai-edr/gui/src-tauri/target/
+
+# Node / npm
+/ai-edr/gui/node_modules/
+
+# Python
+/ai-edr/agent_controller/.venv/
+__pycache__/
+*.pyc
+
+# 秘密情報・実行時生成物(コミットしない)
+/ai-edr/agent_controller/.env
+/ai-edr/agent_controller/model_catalog_cache.json
+/ai-edr/agent_controller/ai_edr_audit.log.jsonl
+/ai-edr/agent_controller/pending_approvals.json
+/ai-edr/tests/_tmp_*.json
+/ai-edr/tests/_tmp_*.jsonl
+
+# OS
+.DS_Store
+
+# ローカルのClaude Code設定(このマシン固有・他プロジェクト参照のhookを含むため追跡しない)
+/.claude/
