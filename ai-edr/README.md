@@ -255,8 +255,11 @@ cargo build --release
   `triage.py`の難読化パターン検知にも使われる。Windowsは現状空文字のままで、
   `NtQueryInformationProcess`かWMI(`Win32_Process.CommandLine`)経由での実装が必要
   (拡張ポイント)。
-- イベントログのXML構造化パース(Windowsは現状XML全文をLLMに渡している)はLayer2側で
-  `xml.etree.ElementTree` を使って要約すると、更にトークン消費を削減できる。
+- イベントログのXML構造化パースは、Windows側(Rust)が生XMLを渡してくるものを
+  Layer2側(`agent_controller/eventlog_summary.py`)で`xml.etree.ElementTree`により
+  EventID/TimeCreated/Provider/主要なEventDataだけに要約し、トークン消費を削減している。
+  パース失敗時は生XMLの先頭2000文字にフォールバックする。Linux側(auditd/journalctl由来の
+  プレーンテキスト行)はそのまま素通しする。
 - 「シリーズ」判定はモデルIDの命名規則からのヒューリスティックであり、完璧な分類ではない
   (`agent_controller/model_catalog.py` の `_extract_series` を参照)。
 - **Windowsの署名検証**は`WinVerifyTrust`で真偽を判定した後、証明書チェーンから発行元の

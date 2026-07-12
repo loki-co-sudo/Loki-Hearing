@@ -8,12 +8,23 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 
 import httpx
 
 
-class MalformedToolCallError(Exception):
-    pass
+@dataclass
+class ToolCallResult:
+    """parse_tool_callsの1件分の結果。argumentsのJSONが壊れていてもここでは例外にせず、
+    errorに理由を入れて返す。呼び出し側(main.py)は、正常なもの(error is None)だけを
+    処理し、壊れたものだけを個別にREJECTできる(P3-1: 1件の不正な引数のために
+    tool_calls全体を巻き添えで捨てない)。
+    """
+
+    call_id: str
+    name: str
+    arguments: dict | None
+    error: str | None = None
 
 
 class OpenRouterClient:
@@ -54,22 +65,31 @@ class OpenRouterClient:
         return data["choices"][0]["message"]
 
     @staticmethod
-    def parse_tool_calls(message: dict) -> list[tuple[str, dict]]:
-        """message.tool_calls を [(tool_name, arguments_dict), ...] に変換する。
-        arguments のJSONが壊れている場合は MalformedToolCallError を送出し、
-        呼び出し側がリトライまたはフォールバックを判断できるようにする。
+    def parse_tool_calls(message: dict) -> list[ToolCallResult]:
+        """message.tool_calls を ToolCallResult のリストに変換する。
+        arguments のJSONが壊れているtool_callがあっても例外は送出せず、そのエントリの
+        error に理由を入れて返す(他の正常なtool_callの処理を妨げないため)。
         """
-        calls = []
-        for tc in message.get("tool_calls") or []:
+        results = []
+        for index, tc in enumerate(message.get("tool_calls") or []):
             fn = tc.get("function", {})
             name = fn.get("name", "")
             raw_args = fn.get("arguments", "{}")
+            call_id = tc.get("id", f"call_{index}")
             try:
                 args = json.loads(raw_args)
-            except json.JSONDecodeError as e:
-                raise MalformedToolCallError(f"tool '{name}' returned invalid JSON arguments: {raw_args!r}") from e
-            calls.append((name, args))
-        return calls
+            except json.JSONDecodeError:
+                results.append(
+                    ToolCallResult(
+                        call_id=call_id,
+                        name=name,
+                        arguments=None,
+                        error=f"tool '{name}' returned invalid JSON arguments: {raw_args!r}",
+                    )
+                )
+                continue
+            results.append(ToolCallResult(call_id=call_id, name=name, arguments=args))
+        return results
 
     def close(self) -> None:
         self._client.close()

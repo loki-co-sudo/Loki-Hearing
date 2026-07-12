@@ -63,6 +63,20 @@ def _tool_call(call_id: str, name: str, arguments: dict) -> dict:
     }
 
 
+def _multi_tool_call(entries: list[tuple[str, str, str]]) -> dict:
+    """複数のtool_callsを持つ1メッセージを組み立てる。entries は
+    (call_id, tool_name, raw_arguments_json_string) のタプル。壊れたJSON文字列を
+    そのまま渡せるよう、呼び出し側でjson.dumps済みの文字列を渡す(P3-1のテスト用)。
+    """
+    return {
+        "role": "assistant",
+        "tool_calls": [
+            {"id": cid, "function": {"name": name, "arguments": raw_args}}
+            for cid, name, raw_args in entries
+        ],
+    }
+
+
 class PipelineTest(unittest.TestCase):
     server: HTTPServer
     thread: threading.Thread
@@ -129,6 +143,46 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('"decision": "auto_execute"', log_text)
         self.assertIn('"decision": "require_approval"', log_text)
         self.assertIn("pending_approval", log_text)
+        Path(audit.path).unlink(missing_ok=True)
+
+    def test_partial_malformed_tool_call_does_not_discard_valid_one(self):
+        # P3-1: 1回の応答に複数tool_callsがあり、一部だけ引数JSONが壊れている場合、
+        # 壊れたものだけREJECTし、正常なものは実行されること(全体を巻き添えで
+        # 捨てて再試行に回さない)。
+        import json
+
+        sensor = SensorClient(f"http://127.0.0.1:{TEST_PORT}", token="mock-token-for-testing-only")
+        snapshot_probe = sensor.get_snapshot()
+        malicious = next(p for p in snapshot_probe.processes if p.pid == 6666)
+
+        llm = ScriptedLLM(
+            [
+                _multi_tool_call(
+                    [
+                        ("broken", "quarantine_file", "{not valid json"),
+                        (
+                            "valid",
+                            "suspend_process",
+                            json.dumps(
+                                {"pid": 6666, "image_path": malicious.image_path, "reason": "masquerading svchost"}
+                            ),
+                        ),
+                    ]
+                ),
+                _tool_call("c-last", "conclude_cycle", {"summary": "handled", "overall_risk": "high"}),
+            ]
+        )
+        audit = AuditLog(str(REPO_ROOT / "tests" / "_tmp_audit3.jsonl"))
+        config = self._config(autonomy_level="auto_safe")
+
+        run_cycle(sensor, llm, audit, config, system_prompt="test system prompt")
+
+        # ScriptedLLMは2ターン分しか用意していない(壊れた引数のための追加リトライは
+        # 起きなかったことの証拠)。もし全体が再試行に回っていればIndexErrorで失敗する。
+        log_text = Path(audit.path).read_text()
+        self.assertIn("llm_output_invalid", log_text)
+        self.assertIn('"decision": "auto_execute"', log_text)
+        self.assertIn("suspend_process", log_text)
         Path(audit.path).unlink(missing_ok=True)
 
     def test_circuit_breaker_blocks_after_limit(self):

@@ -20,6 +20,13 @@ llm:
   # provider の例: anthropic, openai, google, meta-llama, mistralai, deepseek, x-ai, qwen ...
   # series はプロバイダー内のモデルファミリー名(例: claude-opus, gpt, gemini-pro, llama)。
   # 実際に選べる一覧は `python model_catalog.py` で確認できる。
+  #
+  # 既定の meta-llama/llama は無料枠モデルの入り口として選んでいる(2026-07-12時点で
+  # `meta-llama/llama-3.3-70b-instruct:free` に解決され、131,072トークンのコンテキスト長を
+  # 持つ実在の無料モデル)。setup_wizard.py 未実行のまま起動した場合のフォールバックにも使われる
+  # (setup_wizard.py の OFFLINE_FALLBACK_CHOICES を参照)。無料モデルはfunction calling出力が
+  # 不安定なことがあるが、これは triage.py の一次選別(P0-1で実効化)とllm_client.pyの
+  # リトライ/部分REJECT(P3-1)で吸収する設計。setup_wizard.py を実行すればいつでも選び直せる。
   provider: "meta-llama"
   series: "llama"
 

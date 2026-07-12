@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from audit import AuditLog
 from control_api import SharedStatus, build_app
 from control_token import generate_and_write_token
-from llm_client import MalformedToolCallError, OpenRouterClient
+from llm_client import OpenRouterClient
 from model_catalog import ModelCatalog
 from pending_queue import PendingQueue
 from policy import AutonomyLevel, CycleCircuitBreaker, PolicyDecision, decide
@@ -48,21 +48,27 @@ def load_config(path: str) -> dict:
         return yaml.safe_load(f)
 
 
-def resolve_model(config: dict) -> tuple[str, ModelCatalog]:
-    """config の llm設定から、実際に使うOpenRouterモデルIDを決定する。
-    pinned_model_id があればそれを最優先。なければ provider/series から
-    カタログ(自動更新・キャッシュ付き)を使って最新モデルを解決する。
-    """
-    llm_cfg = config["llm"]
+def build_model_catalog(config: dict) -> ModelCatalog:
     catalog_cfg = config.get("model_catalog", {})
-    catalog = ModelCatalog(
+    return ModelCatalog(
         cache_path=str(BASE_DIR / catalog_cfg.get("cache_path", "./model_catalog_cache.json")),
         refresh_interval_hours=catalog_cfg.get("refresh_interval_hours", 24),
     )
 
+
+def resolve_model(config: dict, catalog: ModelCatalog) -> str:
+    """config の llm設定から、実際に使うOpenRouterモデルIDを決定する。
+    pinned_model_id があればそれを最優先。なければ provider/series から
+    カタログ(自動更新・キャッシュ付き)を使って最新モデルを解決する。
+    catalog は呼び出し側(main())で1度だけ生成し、毎サイクル使い回すこと
+    (キャッシュの鮮度判定自体はcatalog内部でファイルの更新時刻を見て行うため、
+    インスタンスを毎回作り直しても正しさには影響しないが、無駄な生成を避ける)。
+    """
+    llm_cfg = config["llm"]
+
     pinned = llm_cfg.get("pinned_model_id")
     if pinned:
-        return pinned, catalog
+        return pinned
 
     provider = llm_cfg.get("provider")
     series = llm_cfg.get("series")
@@ -86,7 +92,7 @@ def resolve_model(config: dict) -> tuple[str, ModelCatalog]:
             f"最後に使用できたモデル '{model_id}' にフォールバックしました。"
             "setup_wizard.py で別のシリーズを選び直すことを推奨します。"
         )
-    return model_id, catalog
+    return model_id
 
 
 def detected_os_label() -> str:
@@ -204,40 +210,46 @@ def run_cycle(
         message = llm.chat(messages, TOOL_SCHEMAS)
         messages.append(message)
 
-        tool_calls = None
-        for attempt in range(max_retries + 1):
-            try:
-                tool_calls = OpenRouterClient.parse_tool_calls(message)
-                break
-            except MalformedToolCallError as e:
-                audit.llm_output_invalid(str(e), attempt)
-                if attempt >= max_retries:
-                    tool_calls = []  # 安全側フォールバック: 何もしない
-                    break
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": f"直前のtool呼び出しの引数が不正なJSONでした: {e}\n有効なJSONで引数を返し直してください。",
-                    }
-                )
-                message = llm.chat(messages, TOOL_SCHEMAS)
-                messages.append(message)
+        results = OpenRouterClient.parse_tool_calls(message)
 
-        if not tool_calls:
+        # 全件のtool_callが壊れている場合のみ、LLMに直し直しを求めて再試行する(改善点#8)。
+        # 一部だけ壊れている場合は再試行せず、正常な呼び出しをそのまま活かし、
+        # 壊れたものだけを個別にREJECTする(P3-1: 1件の不正な引数のためにtool_calls全体を
+        # 巻き添えで捨てない)。
+        attempt = 0
+        while results and all(r.error for r in results) and attempt < max_retries:
+            audit.llm_output_invalid("; ".join(r.error for r in results if r.error), attempt)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "直前のtool呼び出しの引数がすべて不正なJSONでした。有効なJSONで引数を返し直してください。",
+                }
+            )
+            message = llm.chat(messages, TOOL_SCHEMAS)
+            messages.append(message)
+            results = OpenRouterClient.parse_tool_calls(message)
+            attempt += 1
+
+        if not results:
             break
 
         concluded = False
-        for tool_call_id_index, (tool_name, arguments) in enumerate(tool_calls):
+        for result in results:
+            if result.error:
+                audit.llm_output_invalid(result.error, attempt)
+                messages.append({"role": "tool", "tool_call_id": result.call_id, "content": f"REJECTED: invalid arguments ({result.error})"})
+                continue
+
             try:
-                normalized = normalize_tool_call(tool_name, dict(arguments))
+                normalized = normalize_tool_call(result.name, dict(result.arguments or {}))
             except (ValidationError, ValueError) as e:
-                audit.llm_output_invalid(f"tool={tool_name} args={arguments} error={e}", attempt=0)
-                messages.append({"role": "tool", "tool_call_id": _tool_call_id(message, tool_call_id_index), "content": f"REJECTED: invalid arguments ({e})"})
+                audit.llm_output_invalid(f"tool={result.name} args={result.arguments} error={e}", attempt=0)
+                messages.append({"role": "tool", "tool_call_id": result.call_id, "content": f"REJECTED: invalid arguments ({e})"})
                 continue
 
             if normalized is None:
                 # conclude_cycle
-                audit.llm_decision(snapshot.snapshot_id, json.dumps(arguments, ensure_ascii=False), [])
+                audit.llm_decision(snapshot.snapshot_id, json.dumps(result.arguments, ensure_ascii=False), [])
                 concluded = True
                 continue
 
@@ -254,9 +266,9 @@ def run_cycle(
                     audit.circuit_breaker_tripped(f"blocking action {action_name}: cycle limit exceeded")
                     tool_result = "BLOCKED: cycle-level circuit breaker tripped, human review required"
                 else:
-                    result = sensor.execute(action_dict, snapshot.snapshot_id, reason)
-                    audit.action_executed(action_dict, result.model_dump())
-                    tool_result = json.dumps(result.model_dump(), ensure_ascii=False)
+                    exec_result = sensor.execute(action_dict, snapshot.snapshot_id, reason)
+                    audit.action_executed(action_dict, exec_result.model_dump())
+                    tool_result = json.dumps(exec_result.model_dump(), ensure_ascii=False)
             elif decision == PolicyDecision.REQUIRE_APPROVAL:
                 audit.pending_approval(action_dict, reason)
                 if pending_queue is not None:
@@ -268,21 +280,12 @@ def run_cycle(
             else:
                 tool_result = "BLOCKED: autonomy_level=observe, no actions are executed, only logged."
 
-            messages.append(
-                {"role": "tool", "tool_call_id": _tool_call_id(message, tool_call_id_index), "content": tool_result}
-            )
+            messages.append({"role": "tool", "tool_call_id": result.call_id, "content": tool_result})
 
         if concluded:
             break
 
     return snapshot.snapshot_id
-
-
-def _tool_call_id(message: dict, index: int) -> str:
-    calls = message.get("tool_calls") or []
-    if index < len(calls):
-        return calls[index].get("id", f"call_{index}")
-    return f"call_{index}"
 
 
 def _start_control_api(
@@ -327,9 +330,10 @@ def main() -> None:
 
     config = load_config(args.config)
     system_prompt = load_system_prompt()
+    model_catalog = build_model_catalog(config)
 
     try:
-        model_id, _ = resolve_model(config)
+        model_id = resolve_model(config, model_catalog)
     except ModelResolutionError as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
@@ -359,7 +363,7 @@ def main() -> None:
             # 毎サイクル、モデルカタログの自動更新をチェックする。
             # refresh_interval_hours 以内ならネットワークアクセスは発生せずキャッシュを使うだけなので軽量。
             try:
-                new_model_id, _ = resolve_model(config)
+                new_model_id = resolve_model(config, model_catalog)
                 if new_model_id != llm.model:
                     print(f"[モデル更新] {llm.model} -> {new_model_id}")
                     llm.update_model(new_model_id)

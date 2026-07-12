@@ -15,6 +15,7 @@ from typing import Callable
 
 import httpx
 
+from eventlog_summary import summarize_events
 from schemas import PersistenceEntry, ProcessInfo, Snapshot
 
 # VirusTotal Public API の既定レート制限(4 req/分)を踏まえた、1サイクルあたりの
@@ -220,5 +221,5 @@ def build_digest(
         suspicious_persistence=suspicious_persistence,
         low_risk_process_count=low_risk_count,
         network=snapshot.network,
-        events=snapshot.events,
+        events=summarize_events(snapshot.events),
     )

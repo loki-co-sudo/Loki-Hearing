@@ -227,7 +227,12 @@ fn is_protected_persistence_target(_source: &str, _name: &str) -> bool {
     false
 }
 
+/// 既知の善性ハッシュ(例: NSRLのサブセット)を静的に埋め込むための拡張ポイント。
+/// MVPでは意図的に空集合を返す(NSRL等の外部データセット取り込みはこのタスクの
+/// スコープ外であり、実データを伴わない配線だけを先取りで作ると却って死んだ抽象化になる)。
+/// 呼び出し側を実装する際は、ここに `include_str!`/ビルドスクリプトで取り込んだ
+/// ハッシュ集合を返すよう差し替える。
+#[allow(dead_code)]
 pub fn known_good_hash_allowlist() -> HashSet<String> {
-    // MVP: 空。将来的にNSRL等のサブセットをビルド時にembedする拡張ポイント。
     HashSet::new()
 }

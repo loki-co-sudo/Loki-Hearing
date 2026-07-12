@@ -53,6 +53,8 @@
 | 9 | 人間承認待ちアクションをメモリ上だけでなくJSONファイル(`pending_queue.py`)に永続化し、GUI(別プロセス)から`control_api.py`経由で承認/却下できるようにした。 | 承認/却下は本来人間が別画面・別プロセス(GUI)から行いたい操作であり、agent_controller本体のポーリングループのメモリ内に留めると外部から手が届かない。ファイル永続化により、エージェント再起動を跨いでも承認待ち内容が失われない。 |
 | 10 | `control_api.py`にもLayer1と同様のBearerトークン認証を追加(`control_token.py`)。GUIはトークンファイルを読んで`Authorization`ヘッダに付与する。 | loopback bindだけでは「同一ホストの他ユーザー/他プロセス」からの承認/却下操作(=破壊的操作の実行)を防げないため(2026-07-12レビュー P1-1)。 |
 | 11 | Windows側の署名検証(`process.rs::verify_signature`)で、WinVerifyTrust成功後に証明書チェーンから発行元サブジェクト名まで取得し、Microsoft署名は`TrustedMicrosoft`、それ以外の有効署名は`TrustedOther`を返すようにした。`triage.py`の低リスク除外条件もOS非依存(署名ステータス×システムディレクトリ配下)に書き換えた。 | 従来はWindowsで常に`TrustedOther`を返し、Linuxはexclusion条件がWindowsパスのみを見ていたため、決定論的トリアージ(改善#2)が両OSで実質0件除外という設計と実装の乖離があった(2026-07-12レビュー P0-1)。 |
+| 12 | `llm_client.parse_tool_calls`を「1件でも引数JSONが壊れていたら例外で全体を捨てる」から「壊れたtool_callだけを個別にREJECTし、正常なtool_callは処理する」設計に変更。全件が壊れている場合のみLLMに直し直しを求めて再試行する。 | 無料モデルは複数tool_calls中の1件だけ引数JSONを崩すことがあり、従来の実装だとその1件のために正常な(=重要かもしれない)アクションまで巻き添えで捨てて再試行させていた(2026-07-12レビュー P3-1)。 |
+| 13 | Windowsイベントログの生XML(`eventlog.rs`がevent_id=0/time_created=""で全文をsummaryに詰めて返す)を、Layer2の`eventlog_summary.py`が`xml.etree.ElementTree`でEventID/TimeCreated/Provider/主要EventDataだけに構造化・要約してからLLMに渡すようにした。 | XML全文をそのままLLMに渡すとトークン消費が大きく、無料枠モデルのコンテキスト超過やレート制限を招きやすい。パース失敗時は生XMLの先頭2000文字にフォールバックする安全設計(2026-07-12レビュー P3-3)。 |
 
 ## Layer間のIPC
 
