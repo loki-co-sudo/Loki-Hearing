@@ -137,6 +137,13 @@ main {
   color: var(--text);
   font-size: 0.9rem;
 }
+/* ダークモード等でネイティブのドロップダウン一覧(option)が
+   selectのcolorだけ継承し背景は継承しないWebViewがあり、
+   白文字に白背景で読めなくなるため、optionにも明示指定する */
+.field select option {
+  background: var(--panel-bg);
+  color: var(--text);
+}
 .field--checkbox {
   flex-direction: row;
   align-items: center;
