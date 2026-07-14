@@ -115,6 +115,41 @@ class TriageExclusionTest(unittest.TestCase):
         self.assertEqual(digest.low_risk_process_count, 0)
         self.assertEqual(len(digest.suspicious_processes), 1)
 
+    def test_kernel_thread_not_applicable_is_excluded(self):
+        # 回帰テスト: Linuxのカーネルスレッド(実行ファイルを持たない=image_path空、
+        # signature_status=NotApplicable)は、以前は署名チェック失敗(CheckFailed)と
+        # 誤って同一視され、"no deterministic signal; needs LLM review" として
+        # 毎回LLMに提示され続け、誤ってsuspend_process等を提案されるリスクがあった。
+        snapshot = _snapshot([
+            _proc(3, "kworker/0:1", "", "NotApplicable"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(digest.low_risk_process_count, 1)
+        self.assertEqual(digest.suspicious_processes, [])
+
+    def test_kernel_thread_excluded_even_when_trust_signed_disabled(self):
+        # NotApplicableは「署名の信頼判定」とは無関係(そもそも検証対象外)なので、
+        # trust_signed_microsoft_system_binaries=Falseの影響を受けず常に除外される。
+        snapshot = _snapshot([
+            _proc(3, "kworker/0:1", "", "NotApplicable"),
+        ])
+        config = _config()
+        config["triage"]["trust_signed_microsoft_system_binaries"] = False
+        digest = build_digest(snapshot, config)
+        self.assertEqual(digest.low_risk_process_count, 1)
+        self.assertEqual(digest.suspicious_processes, [])
+
+    def test_check_failed_process_is_still_flagged(self):
+        # NotApplicable(実行ファイルなし)と違い、CheckFailed(権限不足等で
+        # 実行ファイルを読み取れなかった)は引き続き疑わしいプロセスとして扱う。
+        snapshot = _snapshot([
+            _proc(6666, "mystery", "", "CheckFailed"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(digest.low_risk_process_count, 0)
+        self.assertEqual(len(digest.suspicious_processes), 1)
+        self.assertIn("signature_status=CheckFailed", digest.suspicious_processes[0].reasons)
+
 
 if __name__ == "__main__":
     unittest.main()

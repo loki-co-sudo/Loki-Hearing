@@ -340,10 +340,21 @@ mod linux {
             .unwrap_or_default()
     }
 
-    fn read_image_path(pid: u32) -> String {
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default()
+    /// `/proc/[pid]/exe` の読み取り結果。カーネルスレッドはそもそも実行ファイルを
+    /// 持たないため常に `ENOENT` になり、これは権限不足等の他のエラーとは区別する
+    /// (前者は署名検証の対象外、後者は検証失敗として引き続き疑わしい扱いにする)。
+    enum ExeLink {
+        Found(String),
+        NoExecutable,
+        Unreadable,
+    }
+
+    fn read_image_path(pid: u32) -> ExeLink {
+        match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(p) => ExeLink::Found(p.to_string_lossy().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExeLink::NoExecutable,
+            Err(_) => ExeLink::Unreadable,
+        }
     }
 
     /// `dpkg -S`/`dpkg -V` をプロセスの数だけ都度subprocess起動すると
@@ -402,8 +413,14 @@ mod linux {
             if comm.is_empty() {
                 continue; // プロセスが既に終了している等
             }
-            let image_path = read_image_path(pid);
-            let (sig, signer) = verify_signature(&image_path, &dpkg_index);
+            let (image_path, sig, signer) = match read_image_path(pid) {
+                ExeLink::Found(path) => {
+                    let (sig, signer) = verify_signature(&path, &dpkg_index);
+                    (path, sig, signer)
+                }
+                ExeLink::NoExecutable => (String::new(), SignatureStatus::NotApplicable, None),
+                ExeLink::Unreadable => (String::new(), SignatureStatus::CheckFailed, None),
+            };
             let sha256 = if image_path.is_empty() {
                 None
             } else if let Some(cached) = hash_cache.get(&image_path) {

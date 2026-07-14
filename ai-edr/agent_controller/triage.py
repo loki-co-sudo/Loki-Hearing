@@ -88,6 +88,17 @@ class TriageDigest:
     events: list
 
 
+def _is_kernel_thread(p: ProcessInfo) -> bool:
+    """実行ファイルを持たないプロセス(Linuxのカーネルスレッド等、signature_status=NotApplicable)。
+    署名検証の対象外であり、CheckFailedと違って検証に失敗したわけではないため、
+    trust_signed_microsoft_system_binariesの設定に関わらず常にlow-riskとして除外する。
+    (これを除外しないと、Linuxで常時大量に存在するカーネルスレッドが
+    "no deterministic signal; needs LLM review" として毎回LLMに提示され続け、
+    誤ってsuspend_process等のアクションを提案されるリスクが残る)
+    """
+    return p.signature_status.value == "NotApplicable"
+
+
 def _is_trusted_system_binary(p: ProcessInfo) -> bool:
     """署名済み(TrustedMicrosoft/TrustedOther)かつ既知のシステムディレクトリ配下なら
     low-riskとして除外してよいと判定する。OS判定はimage_pathの形状で行う
@@ -183,6 +194,10 @@ def build_digest(
     vt_rate_limited = False
 
     for p in snapshot.processes:
+        if _is_kernel_thread(p):
+            low_risk_count += 1
+            continue
+
         if trust_signed and _is_trusted_system_binary(p):
             low_risk_count += 1
             continue

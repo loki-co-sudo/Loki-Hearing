@@ -15,6 +15,8 @@ class SignatureStatus(str, Enum):
     UNSIGNED = "Unsigned"
     INVALID = "Invalid"
     CHECK_FAILED = "CheckFailed"
+    # 実行ファイルを持たないプロセス(Linuxのカーネルスレッド等)。署名検証の対象外。
+    NOT_APPLICABLE = "NotApplicable"
 
 
 class ProcessInfo(BaseModel):

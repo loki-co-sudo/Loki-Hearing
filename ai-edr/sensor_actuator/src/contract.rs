@@ -25,6 +25,9 @@ pub enum SignatureStatus {
     Unsigned,
     Invalid,
     CheckFailed,
+    /// 実行ファイルを持たないプロセス(Linuxのカーネルスレッド等)。署名検証の対象外であり、
+    /// `CheckFailed`(検証を試みたが失敗)とは区別して、triage側で疑わしいとみなさない。
+    NotApplicable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
