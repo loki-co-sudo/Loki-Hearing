@@ -152,8 +152,8 @@ OPENROUTER_API_KEY=(https://openrouter.ai/ で取得したキー)
 
 ## GUI(任意)
 
-`gui/` に、状態確認・監査ログ閲覧・承認待ちアクションの承認/却下ができる
-Tauri製デスクトップGUIがある。agent_controllerが公開する制御API(`control_api`、既定
+`gui/` に、状態確認・監査ログ閲覧・承認待ちアクションの承認/却下・**設定変更・Layer2の起動制御**が
+できるTauri製デスクトップGUIがある。agent_controllerが公開する制御API(`control_api`、既定
 `127.0.0.1:8766`)だけを叩く薄いクライアントで、sensor_actuatorやLLMには直接触れない。
 control_apiはBearerトークン認証を要求するが、GUIはagent_controllerが書き出したトークンファイル
 (Windows: `%LOCALAPPDATA%\ai-edr\control_token`、Linux: `~/.local/state/ai-edr/control_token`。
@@ -183,11 +183,96 @@ cd gui
 agent_controllerを先に起動しておくとGUIが状態を表示できる(GUI単体でも起動はできるが、
 接続できない旨が表示される)。
 
-> **開発環境での検証状況について**: このリポジトリはLinux開発機で作成しているが、
-> 開発機にTauriのビルドに必要なシステムライブラリ(pkg-config、webkit2gtk-4.1-dev等)が
-> 未導入のため、GUIのRust側は`cargo check`レベルの検証(依存クレートの解決までは成功)に
-> 留まっている。上記コマンドでシステムライブラリを導入した環境で実際に`./dev.sh`を
-> 実行して動作確認することを推奨する。
+> **開発環境での検証状況について**: 上記のシステムライブラリを導入したLinux環境で
+> `./dev.sh`(開発モード、ウィンドウ表示を実機確認済み)および`./build.sh`
+> (`AppImage`/`.deb`/`.rpm`のバンドル生成)の両方が実際に動作することを確認済み。
+
+### 設定変更
+
+GUIの「設定」パネルから、AIプロバイダー・シリーズ(無料/有料タグ付きで一覧表示)・自律レベル・
+監視間隔・VirusTotal照会の有無・1サイクルあたりの破壊的操作上限を変更できる
+(`control_api`の`GET/PUT /config`、`GET /config/model-choices`)。保存すると`config.yaml`に
+書き込まれるが、main.pyは起動時に一度だけ設定を読み込む構造のため、**反映には次項の「再起動」が
+必要**。自律レベルをより自動実行の範囲が広い方向(例: `auto_safe`→`full_auto`)へ変更する場合は、
+誤操作防止のため保存前に確認ダイアログが出る。
+
+### Layer2の起動制御
+
+「Layer2の制御」パネルのボタンから、Layer2(`ai-edr-agent.service`、ユーザーサービス)を
+start/stop/restartできる。GUI(Tauriのバックエンド、Rust)が`systemctl --user`を直接呼び出す形で
+実装しており、**root権限は不要**。事前に`systemd/install-agent-user-service.sh`でユーザーサービス
+として登録しておく必要がある(下記「自動起動」章を参照)。未登録の場合はボタン操作時にエラーで
+その旨が表示される。
+
+### アイコン
+
+`gui/src-tauri/icons/`配下のアイコンはこのプロジェクト用に作成したオリジナルデザイン
+(盾+AIチップ+チェックマークのモチーフ)。元のSVGは`icon-source.svg`にあり、編集後は
+以下で全サイズを再生成できる(`cairosvg`が必要。システムのpipが
+externally-managedな場合は`python3 -m venv`等で別途venvを用意すること):
+
+```bash
+pip install cairosvg
+python3 -c "
+import cairosvg
+for name, size in [('icon.png',1024), ('128x128.png',128), ('128x128@2x.png',256), ('32x32.png',32)]:
+    cairosvg.svg2png(url='gui/src-tauri/icons/icon-source.svg', write_to=f'gui/src-tauri/icons/{name}', output_width=size, output_height=size)
+"
+convert gui/src-tauri/icons/icon.png -define icon:auto-resize=16,32,48,64,128,256 gui/src-tauri/icons/icon.ico
+```
+
+## 自動起動(PC起動時にLayer1/Layer2を常駐、ログイン時にGUIを起動)
+
+毎回手動で`run_as_root.sh`/`start_agent.sh`/GUIを起動したくない場合、以下で自動化できる(Linux用)。
+
+### Layer1(systemサービス、root権限で登録)
+
+```bash
+cd ai-edr
+sudo ./systemd/install.sh
+```
+
+- 実行には事前に「セットアップ」章の1(ビルド)が完了している必要がある(未完了だとエラーで止まる)。
+- `sensor_actuator/target/release/ai-edr-agent-svc`をsystemサービス(`ai-edr-sensor.service`、
+  root権限)として登録し、即座に有効化・起動する。
+- 状態確認: `systemctl status ai-edr-sensor`
+- ログ確認: `journalctl -u ai-edr-sensor -f`
+- 取り消す場合: `sudo ./systemd/uninstall.sh`
+
+### Layer2(ユーザーサービス、root権限不要)
+
+```bash
+cd ai-edr
+./systemd/install-agent-user-service.sh
+```
+
+- 実行には事前に「セットアップ」章の2〜3(venv作成・APIキー設定)が完了している必要がある。
+- **root権限は不要**(sudoを付けずに実行すること)。`agent_controller/.venv/bin/python main.py`を
+  systemdの**ユーザーサービス**(`~/.config/systemd/user/ai-edr-agent.service`)として登録する。
+  Layer1のようなsystemサービスにしていないのは、GUIの「設定」画面から同じユーザー権限のまま
+  root権限なしでstart/stop/restartできるようにするため(下記GUI章を参照)。
+  トークンファイル(`/var/lib/ai-edr/token`、`ai-edr`グループ限定)へのアクセスは、
+  ユーザーサービスの起動時にOSが現在のグループ所属を読み直すため、手動での`newgrp`/再ログインは
+  スクリプト実行後の初回起動時には不要(ただし`ai-edr`グループへの追加自体はLayer1の初回起動時に
+  行われる点は従来通り)。
+- 状態確認: `systemctl --user status ai-edr-agent`
+- ログ確認: `journalctl --user -u ai-edr-agent -f`
+- 取り消す場合: `./systemd/uninstall-agent-user-service.sh`(root権限不要)
+- PC起動直後(デスクトップにログインする前)からLayer2を自動起動させたい場合は、
+  スクリプト実行後の案内に従って`sudo loginctl enable-linger <ユーザー名>`を一度だけ実行する
+  (この1行のみroot権限が必要。実行しないと、デスクトップに一度ログインするまでLayer2は起動しない)。
+
+### GUI(ログイン時に自動起動、XDG autostart)
+
+```bash
+cd ai-edr/gui
+./build.sh                 # 未ビルドならリリースビルドを作成(root権限不要)
+./install_autostart.sh     # ログイン時自動起動を設定(root権限不要)
+```
+
+- `~/.config/autostart/ai-edr-gui.desktop`(または`$XDG_CONFIG_HOME/autostart/`)に
+  デスクトップエントリを作成し、次回のデスクトップログインからGUIが自動で開くようにする。
+- 取り消す場合: `rm ~/.config/autostart/ai-edr-gui.desktop`
 
 ## 使用するAIモデルの選び方・自動更新の仕組み
 

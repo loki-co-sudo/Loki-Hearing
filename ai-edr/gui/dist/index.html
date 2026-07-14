@@ -28,6 +28,64 @@
       </dl>
     </section>
 
+    <section class="panel" id="service-panel">
+      <h2>Layer2(エージェント本体)の制御 <span id="service-state" class="badge badge--muted">不明</span></h2>
+      <p class="hint">
+        systemdのユーザーサービス(<code>ai-edr-agent.service</code>)としてstart/stop/restartする
+        (root権限は不要)。未登録の場合は <code>systemd/install-agent-user-service.sh</code> を先に実行すること。
+      </p>
+      <div class="button-row">
+        <button id="btn-agent-start" class="btn-secondary">起動</button>
+        <button id="btn-agent-stop" class="btn-secondary">停止</button>
+        <button id="btn-agent-restart" class="btn-secondary">再起動</button>
+      </div>
+      <p id="service-message" class="hint"></p>
+    </section>
+
+    <section class="panel" id="settings-panel">
+      <h2>設定</h2>
+      <p class="hint">
+        変更を保存すると <code>config.yaml</code> に書き込まれる。反映するには上の「再起動」を実行すること。
+      </p>
+      <form id="settings-form">
+        <div class="field">
+          <label for="setting-provider">AIプロバイダー</label>
+          <select id="setting-provider"></select>
+        </div>
+        <div class="field">
+          <label for="setting-series">シリーズ(モデル)</label>
+          <select id="setting-series"></select>
+        </div>
+        <div class="field">
+          <label for="setting-autonomy">自律レベル</label>
+          <select id="setting-autonomy">
+            <option value="observe">observe(監視のみ・自動実行なし)</option>
+            <option value="suggest">suggest(提案のみ・すべて承認待ち)</option>
+            <option value="auto_safe">auto_safe(可逆な操作のみ自動実行・既定)</option>
+            <option value="full_auto">full_auto(kill・永続化削除も自動実行)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="setting-interval">監視間隔(秒)</label>
+          <input id="setting-interval" type="number" min="1" step="1" />
+        </div>
+        <div class="field field--checkbox">
+          <label>
+            <input id="setting-virustotal" type="checkbox" />
+            VirusTotal照会を有効にする
+          </label>
+        </div>
+        <div class="field">
+          <label for="setting-max-destructive">1サイクルあたりの破壊的操作の上限</label>
+          <input id="setting-max-destructive" type="number" min="1" step="1" />
+        </div>
+        <div class="button-row">
+          <button type="submit" id="btn-settings-save" class="btn-secondary">保存</button>
+        </div>
+        <p id="settings-message" class="hint"></p>
+      </form>
+    </section>
+
     <section class="panel" id="pending-panel">
       <h2>承認待ちアクション <span id="pending-count" class="badge">0</span></h2>
       <p class="hint">

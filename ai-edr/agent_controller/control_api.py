@@ -10,17 +10,28 @@ Layer1と同様127.0.0.1のみでbindし、外部ネットワークからは疎�
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 from pathlib import Path
 from typing import Any
 
+import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 from audit import AuditLog
+from model_catalog import ModelCatalog, list_choices
 from pending_queue import PendingQueue
+from policy import AutonomyLevel
 from sensor_client import SensorClient
+
+CONFIG_HEADER = (
+    "# AI-EDR エージェント設定。\n"
+    "# 各項目の説明は config.example.yaml を参照。\n"
+    "# setup_wizard.py、またはGUIの「設定」画面から変更すると、このファイルが自動的に書き換わる。\n"
+    "# (変更を反映するにはLayer2の再起動が必要)\n"
+)
 
 
 class SharedStatus:
@@ -53,12 +64,34 @@ class ApproveDenyResponse(BaseModel):
     message: str
 
 
+class ConfigUpdate(BaseModel):
+    provider: str
+    series: str
+    pinned_model_id: str | None = None
+    autonomy_level: AutonomyLevel
+    polling_interval_seconds: int
+    enable_virustotal_lookup: bool
+    max_destructive_actions_per_cycle: int
+
+
+def _read_config(config_path: Path) -> dict:
+    with open(config_path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def _write_config(config_path: Path, data: dict) -> None:
+    body = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    config_path.write_text(CONFIG_HEADER + "\n" + body, encoding="utf-8")
+
+
 def build_app(
     sensor: SensorClient,
     audit: AuditLog,
     pending_queue: PendingQueue,
     status: SharedStatus,
     token: str,
+    config_path: Path,
+    model_catalog: ModelCatalog,
 ) -> FastAPI:
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         if authorization != f"Bearer {token}":
@@ -104,5 +137,51 @@ def build_app(
             raise HTTPException(status_code=404, detail="pending action not found")
         audit.pending_resolved(entry["action"], "denied", "denied via GUI")
         return ApproveDenyResponse(ok=True, message=f"denied: {entry['action'].get('action')}")
+
+    @app.get("/config")
+    def get_config() -> dict:
+        return _read_config(config_path)
+
+    @app.get("/config/model-choices")
+    def get_model_choices() -> list[dict]:
+        try:
+            catalog = model_catalog.get()
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+        return [dataclasses.asdict(info) for info in list_choices(catalog)]
+
+    @app.put("/config", response_model=ApproveDenyResponse)
+    def update_config(body: ConfigUpdate) -> ApproveDenyResponse:
+        if body.polling_interval_seconds <= 0:
+            raise HTTPException(status_code=400, detail="polling_interval_seconds must be positive")
+        if body.max_destructive_actions_per_cycle <= 0:
+            raise HTTPException(status_code=400, detail="max_destructive_actions_per_cycle must be positive")
+
+        if not body.pinned_model_id:
+            try:
+                catalog = model_catalog.get()
+            except RuntimeError as e:
+                raise HTTPException(status_code=503, detail=str(e)) from e
+            provider_group = catalog.get(body.provider)
+            if not provider_group or body.series not in provider_group:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"provider '{body.provider}' / series '{body.series}' はカタログに見つかりません",
+                )
+
+        data = _read_config(config_path)
+        data["llm"]["provider"] = body.provider
+        data["llm"]["series"] = body.series
+        data["llm"]["pinned_model_id"] = body.pinned_model_id
+        data["autonomy_level"] = body.autonomy_level.value
+        data.setdefault("polling", {})["interval_seconds"] = body.polling_interval_seconds
+        data.setdefault("triage", {})["enable_virustotal_lookup"] = body.enable_virustotal_lookup
+        data["max_destructive_actions_per_cycle"] = body.max_destructive_actions_per_cycle
+        _write_config(config_path, data)
+
+        return ApproveDenyResponse(
+            ok=True,
+            message="設定を保存しました。反映するにはLayer2を再起動してください。",
+        )
 
     return app

@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import yaml
+
 REPO_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(REPO_ROOT / "agent_controller"))
 
@@ -19,6 +21,38 @@ from audit import AuditLog  # noqa: E402
 from control_api import SharedStatus, build_app  # noqa: E402
 from pending_queue import PendingQueue  # noqa: E402
 from schemas import ExecuteResult  # noqa: E402
+
+FAKE_CATALOG = {
+    "openai": {
+        "gpt": {
+            "provider": "openai",
+            "provider_display": "OpenAI",
+            "series": "gpt",
+            "latest_model_id": "openai/gpt-5",
+            "latest_model_display": "OpenAI: GPT-5",
+            "created": 1700000000,
+            "is_free": False,
+            "context_length": 128000,
+            "variant_count": 1,
+        }
+    }
+}
+
+MINIMAL_CONFIG = {
+    "sensor": {"base_url": "http://127.0.0.1:8765", "request_timeout_seconds": 15},
+    "llm": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "provider": "meta-llama",
+        "series": "llama",
+        "pinned_model_id": None,
+        "temperature": 0.1,
+    },
+    "autonomy_level": "auto_safe",
+    "max_destructive_actions_per_cycle": 5,
+    "polling": {"interval_seconds": 30},
+    "triage": {"enable_virustotal_lookup": True},
+    "control_api": {"enabled": True, "host": "127.0.0.1", "port": 8766},
+}
 
 
 class PendingQueueTest(unittest.TestCase):
@@ -52,8 +86,10 @@ class ControlApiTest(unittest.TestCase):
     def setUp(self):
         self.pending_path = REPO_ROOT / "tests" / "_tmp_pending_api.json"
         self.audit_path = REPO_ROOT / "tests" / "_tmp_audit_api.jsonl"
+        self.config_path = REPO_ROOT / "tests" / "_tmp_config_api.yaml"
         self.pending_path.unlink(missing_ok=True)
         self.audit_path.unlink(missing_ok=True)
+        self.config_path.write_text(yaml.safe_dump(MINIMAL_CONFIG), encoding="utf-8")
 
         self.queue = PendingQueue(str(self.pending_path))
         self.audit = AuditLog(str(self.audit_path))
@@ -63,14 +99,20 @@ class ControlApiTest(unittest.TestCase):
         self.sensor = MagicMock()
         self.sensor.execute.return_value = ExecuteResult(ok=True, message="killed pid 123", backup_path=None)
 
+        self.model_catalog = MagicMock()
+        self.model_catalog.get.return_value = FAKE_CATALOG
+
         self.token = "test-control-token"
-        app = build_app(self.sensor, self.audit, self.queue, self.status, self.token)
+        app = build_app(
+            self.sensor, self.audit, self.queue, self.status, self.token, self.config_path, self.model_catalog
+        )
         self.client = TestClient(app)
         self.auth_headers = {"Authorization": f"Bearer {self.token}"}
 
     def tearDown(self):
         self.pending_path.unlink(missing_ok=True)
         self.audit_path.unlink(missing_ok=True)
+        self.config_path.unlink(missing_ok=True)
 
     def test_status_reflects_shared_state(self):
         resp = self.client.get("/status", headers=self.auth_headers)
@@ -122,6 +164,94 @@ class ControlApiTest(unittest.TestCase):
     def test_approve_unknown_id_returns_404(self):
         resp = self.client.post("/pending/does-not-exist/approve", headers=self.auth_headers)
         self.assertEqual(resp.status_code, 404)
+
+    def test_get_config_without_token_is_unauthorized(self):
+        resp = self.client.get("/config")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_get_config_returns_current_values(self):
+        resp = self.client.get("/config", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["llm"]["provider"], "meta-llama")
+
+    def test_get_model_choices_returns_catalog_entries(self):
+        resp = self.client.get("/config/model-choices", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        choices = resp.json()
+        self.assertEqual(len(choices), 1)
+        self.assertEqual(choices[0]["latest_model_id"], "openai/gpt-5")
+
+    def test_put_config_updates_and_persists(self):
+        payload = {
+            "provider": "openai",
+            "series": "gpt",
+            "pinned_model_id": None,
+            "autonomy_level": "suggest",
+            "polling_interval_seconds": 60,
+            "enable_virustotal_lookup": False,
+            "max_destructive_actions_per_cycle": 3,
+        }
+        resp = self.client.put("/config", json=payload, headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["ok"])
+
+        saved = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["llm"]["provider"], "openai")
+        self.assertEqual(saved["llm"]["series"], "gpt")
+        self.assertEqual(saved["autonomy_level"], "suggest")
+        self.assertEqual(saved["polling"]["interval_seconds"], 60)
+        self.assertFalse(saved["triage"]["enable_virustotal_lookup"])
+        self.assertEqual(saved["max_destructive_actions_per_cycle"], 3)
+
+    def test_put_config_without_token_is_unauthorized_and_does_not_write(self):
+        payload = {
+            "provider": "openai",
+            "series": "gpt",
+            "autonomy_level": "suggest",
+            "polling_interval_seconds": 60,
+            "enable_virustotal_lookup": False,
+            "max_destructive_actions_per_cycle": 3,
+        }
+        resp = self.client.put("/config", json=payload)
+        self.assertEqual(resp.status_code, 401)
+        saved = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["llm"]["provider"], "meta-llama")
+
+    def test_put_config_rejects_unknown_provider_series(self):
+        payload = {
+            "provider": "no-such-provider",
+            "series": "no-such-series",
+            "autonomy_level": "suggest",
+            "polling_interval_seconds": 60,
+            "enable_virustotal_lookup": False,
+            "max_destructive_actions_per_cycle": 3,
+        }
+        resp = self.client.put("/config", json=payload, headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 400)
+
+    def test_put_config_rejects_invalid_autonomy_level(self):
+        payload = {
+            "provider": "openai",
+            "series": "gpt",
+            "autonomy_level": "godmode",
+            "polling_interval_seconds": 60,
+            "enable_virustotal_lookup": False,
+            "max_destructive_actions_per_cycle": 3,
+        }
+        resp = self.client.put("/config", json=payload, headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 422)
+
+    def test_put_config_rejects_non_positive_polling_interval(self):
+        payload = {
+            "provider": "openai",
+            "series": "gpt",
+            "autonomy_level": "suggest",
+            "polling_interval_seconds": 0,
+            "enable_virustotal_lookup": False,
+            "max_destructive_actions_per_cycle": 3,
+        }
+        resp = self.client.put("/config", json=payload, headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 400)
 
 
 if __name__ == "__main__":

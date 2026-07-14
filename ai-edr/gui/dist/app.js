@@ -158,9 +158,146 @@ async function refreshAudit() {
   }
 }
 
+const SERVICE_STATE_LABELS = {
+  active: ["ok", "稼働中"],
+  inactive: ["muted", "停止中"],
+  failed: ["error", "失敗"],
+  unknown: ["muted", "不明"],
+};
+
+async function refreshServiceStatus() {
+  const badge = document.getElementById("service-state");
+  try {
+    const state = (await invoke("agent_service_status")).trim();
+    const [cls, label] = SERVICE_STATE_LABELS[state] ?? ["muted", state || "不明"];
+    badge.className = `badge badge--${cls}`;
+    badge.textContent = label;
+  } catch (e) {
+    badge.className = "badge badge--muted";
+    badge.textContent = "不明";
+  }
+}
+
+async function runAgentServiceAction(cmd, button) {
+  const message = document.getElementById("service-message");
+  const buttons = [btnAgentStart, btnAgentStop, btnAgentRestart];
+  buttons.forEach((b) => (b.disabled = true));
+  message.textContent = "実行中…";
+  try {
+    const result = await invoke(cmd);
+    message.textContent = result;
+  } catch (e) {
+    message.textContent = `失敗しました: ${e}`;
+  } finally {
+    buttons.forEach((b) => (b.disabled = false));
+    await refreshServiceStatus();
+  }
+}
+
+const btnAgentStart = document.getElementById("btn-agent-start");
+const btnAgentStop = document.getElementById("btn-agent-stop");
+const btnAgentRestart = document.getElementById("btn-agent-restart");
+btnAgentStart.onclick = () => runAgentServiceAction("agent_service_start");
+btnAgentStop.onclick = () => runAgentServiceAction("agent_service_stop");
+btnAgentRestart.onclick = () => runAgentServiceAction("agent_service_restart");
+
+const AUTONOMY_ORDER = ["observe", "suggest", "auto_safe", "full_auto"];
+let currentConfig = null;
+let modelChoices = [];
+
+function populateSeriesOptions(provider) {
+  const seriesSelect = document.getElementById("setting-series");
+  seriesSelect.innerHTML = "";
+  const choices = modelChoices.filter((c) => c.provider === provider);
+  for (const c of choices) {
+    const opt = document.createElement("option");
+    opt.value = c.series;
+    opt.textContent = `${c.latest_model_display}${c.is_free ? "(無料)" : "(有料)"}`;
+    seriesSelect.appendChild(opt);
+  }
+}
+
+function populateProviderOptions() {
+  const providerSelect = document.getElementById("setting-provider");
+  providerSelect.innerHTML = "";
+  const seen = new Set();
+  for (const c of modelChoices) {
+    if (seen.has(c.provider)) continue;
+    seen.add(c.provider);
+    const opt = document.createElement("option");
+    opt.value = c.provider;
+    opt.textContent = c.provider_display;
+    providerSelect.appendChild(opt);
+  }
+  providerSelect.onchange = () => populateSeriesOptions(providerSelect.value);
+}
+
+async function loadSettings() {
+  const message = document.getElementById("settings-message");
+  try {
+    modelChoices = await invoke("get_model_choices");
+    populateProviderOptions();
+
+    currentConfig = await invoke("get_config");
+    document.getElementById("setting-provider").value = currentConfig.llm.provider;
+    populateSeriesOptions(currentConfig.llm.provider);
+    document.getElementById("setting-series").value = currentConfig.llm.series;
+    document.getElementById("setting-autonomy").value = currentConfig.autonomy_level ?? "auto_safe";
+    document.getElementById("setting-interval").value = currentConfig.polling?.interval_seconds ?? 30;
+    document.getElementById("setting-virustotal").checked = !!currentConfig.triage?.enable_virustotal_lookup;
+    document.getElementById("setting-max-destructive").value =
+      currentConfig.max_destructive_actions_per_cycle ?? 5;
+    message.textContent = "";
+  } catch (e) {
+    message.textContent = `設定を読み込めませんでした(Layer2が起動しているか確認してください): ${e}`;
+  }
+}
+
+document.getElementById("settings-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const message = document.getElementById("settings-message");
+  const saveBtn = document.getElementById("btn-settings-save");
+
+  const newAutonomy = document.getElementById("setting-autonomy").value;
+  const oldAutonomy = currentConfig?.autonomy_level ?? "auto_safe";
+  if (AUTONOMY_ORDER.indexOf(newAutonomy) > AUTONOMY_ORDER.indexOf(oldAutonomy)) {
+    const ok = confirm(
+      `自律レベルを「${oldAutonomy}」から「${newAutonomy}」へ変更します。\n` +
+        "より自動実行の範囲が広がる(kill・永続化削除等が自動実行される場合があります)変更です。本当に保存しますか?"
+    );
+    if (!ok) return;
+  }
+
+  const payload = {
+    provider: document.getElementById("setting-provider").value,
+    series: document.getElementById("setting-series").value,
+    pinned_model_id: currentConfig?.llm?.pinned_model_id ?? null,
+    autonomy_level: newAutonomy,
+    polling_interval_seconds: parseInt(document.getElementById("setting-interval").value, 10),
+    enable_virustotal_lookup: document.getElementById("setting-virustotal").checked,
+    max_destructive_actions_per_cycle: parseInt(
+      document.getElementById("setting-max-destructive").value,
+      10
+    ),
+  };
+
+  saveBtn.disabled = true;
+  message.textContent = "保存中…";
+  try {
+    const result = await invoke("update_config", { body: payload });
+    message.textContent = result.message ?? "保存しました。";
+    currentConfig = await invoke("get_config");
+  } catch (e) {
+    message.textContent = `保存に失敗しました: ${e}`;
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
+
 async function refreshAll() {
-  await Promise.all([refreshStatus(), refreshPending(), refreshAudit()]);
+  await Promise.all([refreshStatus(), refreshPending(), refreshAudit(), refreshServiceStatus()]);
 }
 
 refreshAll();
+loadSettings();
 setInterval(refreshAll, POLL_INTERVAL_MS);

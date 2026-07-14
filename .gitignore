@@ -1,6 +1,7 @@
 # Rust
 /ai-edr/sensor_actuator/target/
 /ai-edr/gui/src-tauri/target/
+/ai-edr/gui/src-tauri/gen/
 
 # Node / npm
 /ai-edr/gui/node_modules/
@@ -13,6 +14,7 @@ __pycache__/
 # 秘密情報・実行時生成物(コミットしない)
 /ai-edr/agent_controller/.env
 /ai-edr/agent_controller/model_catalog_cache.json
+/ai-edr/agent_controller/model_catalog_cache.last_good.json
 /ai-edr/agent_controller/ai_edr_audit.log.jsonl
 /ai-edr/agent_controller/pending_approvals.json
 /ai-edr/tests/_tmp_*.json

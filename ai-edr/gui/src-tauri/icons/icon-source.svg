@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="shieldBg" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#1e2a4a"/>
+      <stop offset="50%" stop-color="#141d38"/>
+      <stop offset="100%" stop-color="#0a0f22"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#0891b2"/>
+    </linearGradient>
+    <linearGradient id="chip" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="42%" r="55%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+
+  <path d="M256 20 L448 100 V228 C448 356 256 492 256 492 C256 492 64 356 64 228 V100 Z"
+        fill="url(#shieldBg)" stroke="url(#rim)" stroke-width="10"/>
+  <path d="M256 20 L448 100 V228 C448 356 256 492 256 492 C256 492 64 356 64 228 V100 Z"
+        fill="none" stroke="#a5f3fc" stroke-opacity="0.25" stroke-width="1.5"/>
+
+  <circle cx="256" cy="248" r="140" fill="url(#glow)" filter="url(#soft)"/>
+
+  <g stroke="#38bdf8" stroke-opacity="0.6" stroke-width="4" fill="none" stroke-linecap="round">
+    <path d="M124 168 v-24 h24"/>
+    <path d="M364 168 v-24 h-24"/>
+    <path d="M124 328 v24 h24"/>
+    <path d="M364 328 v24 h-24"/>
+  </g>
+
+  <rect x="192" y="182" width="128" height="128" rx="20" fill="#0a1220" stroke="url(#chip)" stroke-width="6"/>
+
+  <g stroke="url(#chip)" stroke-width="6" stroke-linecap="round" fill="none">
+    <path d="M192 222 h-22"/>
+    <path d="M192 270 h-22"/>
+    <path d="M320 222 h22"/>
+    <path d="M320 270 h22"/>
+    <path d="M232 182 v-22"/>
+    <path d="M280 182 v-22"/>
+    <path d="M232 310 v22"/>
+    <path d="M280 310 v22"/>
+  </g>
+
+  <path d="M222 250 L246 276 L292 220" fill="none" stroke="url(#chip)" stroke-width="16"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

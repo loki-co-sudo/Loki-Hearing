@@ -294,6 +294,8 @@ def _start_control_api(
     pending_queue: PendingQueue,
     status: SharedStatus,
     control_api_cfg: dict,
+    config_path: Path,
+    model_catalog: ModelCatalog,
 ) -> None:
     """GUI向け制御APIをバックグラウンドスレッドで起動する。ポーリングループ本体は
     このスレッドとは独立して動き続ける(GUIが無くても/落ちていてもエージェントは動作する)。
@@ -301,7 +303,7 @@ def _start_control_api(
     import uvicorn
 
     token = generate_and_write_token()
-    app = build_app(sensor, audit, pending_queue, status, token)
+    app = build_app(sensor, audit, pending_queue, status, token, config_path, model_catalog)
     host = control_api_cfg.get("host", "127.0.0.1")
     port = control_api_cfg.get("port", 8766)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
@@ -356,7 +358,9 @@ def main() -> None:
 
     # GUI(Tauriアプリ)向けの制御API。--once(デバッグ用の単発実行)では起動しない。
     if control_api_cfg.get("enabled", True) and not args.once:
-        _start_control_api(sensor, audit, pending_queue, status, control_api_cfg)
+        _start_control_api(
+            sensor, audit, pending_queue, status, control_api_cfg, Path(args.config), model_catalog
+        )
 
     try:
         while True:

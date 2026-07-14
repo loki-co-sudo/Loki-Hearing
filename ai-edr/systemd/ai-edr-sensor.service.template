@@ -1,0 +1,13 @@
+[Unit]
+Description=AI-EDR Sensor/Actuator (Layer1)
+Documentation=file://__REPO_DIR__/README.md
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=__REPO_DIR__/sensor_actuator/target/release/ai-edr-agent-svc
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
