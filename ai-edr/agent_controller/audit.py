@@ -49,3 +49,7 @@ class AuditLog:
 
     def llm_output_invalid(self, raw_output: str, attempt: int) -> None:
         self._write("llm_output_invalid", {"raw_output": raw_output[:2000], "attempt": attempt})
+
+    def sensor_unreachable(self, detail: str) -> None:
+        """Layer1(センサー)との通信失敗。サイクルはスキップされ、次の周期で再試行される。"""
+        self._write("sensor_unreachable", {"detail": detail})

@@ -93,6 +93,21 @@ pub fn is_protected_pid(pid: u32) -> bool {
     PROTECTED_PIDS.contains(&pid)
 }
 
+/// 自己保護: このセンサー/アクチュエータ自身のプロセスを対象にしたsuspend/killを拒否する。
+/// LLMが「不審な常駐プロセス」としてEDR自身を挙げてくる事例が実際に発生した
+/// (自分をSIGSTOPすると監視・復旧手段そのものが失われる)ため、PID完全一致で無条件に弾く。
+pub fn is_self_pid(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
+/// 自己保護: AI-EDR自身のサービス登録(Layer1のai-edr-sensor / Layer2のai-edr-agent)を
+/// remove_persistence の対象にできない。source(systemd:system/systemd:user等)を問わず拒否する。
+fn is_edr_own_service(name: &str) -> bool {
+    let lname = name.to_lowercase();
+    let stripped = lname.strip_suffix(".service").unwrap_or(&lname);
+    stripped == "ai-edr-sensor" || stripped == "ai-edr-agent"
+}
+
 pub fn is_protected_name(name: &str) -> bool {
     let lname = name.to_lowercase();
     PROTECTED_PROCESS_NAMES.iter().any(|p| *p == lname)
@@ -112,6 +127,11 @@ pub fn revalidate_against_snapshot(action: &ActuatorAction, snapshot: &Snapshot)
         | ActuatorAction::KillTree { pid, image_path } => {
             if is_protected_pid(*pid) {
                 return Err(format!("pid {pid} is a protected system pid"));
+            }
+            if is_self_pid(*pid) {
+                return Err(format!(
+                    "pid {pid} is the AI-EDR sensor/actuator itself (self-protection)"
+                ));
             }
             let found = snapshot
                 .processes
@@ -146,6 +166,11 @@ pub fn revalidate_against_snapshot(action: &ActuatorAction, snapshot: &Snapshot)
             let lsource = source.to_lowercase();
             if lsource.ends_with(r"\currentversion") || lsource == r"hklm\system" {
                 return Err(format!("source '{source}' is a protected registry root"));
+            }
+            if is_edr_own_service(name) {
+                return Err(format!(
+                    "'{name}' is the AI-EDR's own service registration (self-protection)"
+                ));
             }
             if is_protected_persistence_target(source, name) {
                 return Err(format!("'{name}' in '{source}' is a protected system service"));
@@ -235,4 +260,73 @@ fn is_protected_persistence_target(_source: &str, _name: &str) -> bool {
 #[allow(dead_code)]
 pub fn known_good_hash_allowlist() -> HashSet<String> {
     HashSet::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{ProcessInfo, SignatureStatus, Snapshot};
+
+    fn own_process() -> ProcessInfo {
+        ProcessInfo {
+            pid: std::process::id(),
+            ppid: 1,
+            name: "ai-edr-agent-svc".into(),
+            image_path: "/opt/ai-edr/ai-edr-agent-svc".into(),
+            command_line: String::new(),
+            signature_status: SignatureStatus::Unsigned,
+            signer: None,
+            sha256: None,
+        }
+    }
+
+    fn snapshot_with(processes: Vec<ProcessInfo>) -> Snapshot {
+        Snapshot {
+            snapshot_id: "test-snap".into(),
+            taken_at: "2026-01-01T00:00:00Z".into(),
+            processes,
+            persistence: Vec::new(),
+            network: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn suspend_of_own_pid_is_rejected() {
+        let snap = snapshot_with(vec![own_process()]);
+        let action = ActuatorAction::SuspendProcess {
+            pid: std::process::id(),
+            image_path: "/opt/ai-edr/ai-edr-agent-svc".into(),
+        };
+        let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
+        assert!(err.contains("self-protection"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn kill_tree_of_own_pid_is_rejected() {
+        let snap = snapshot_with(vec![own_process()]);
+        let action = ActuatorAction::KillTree {
+            pid: std::process::id(),
+            image_path: "/opt/ai-edr/ai-edr-agent-svc".into(),
+        };
+        let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
+        assert!(err.contains("self-protection"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn remove_persistence_of_edr_own_services_is_rejected() {
+        let snap = snapshot_with(Vec::new());
+        for (source, name) in [
+            ("systemd:system", "ai-edr-sensor.service"),
+            ("systemd:user", "ai-edr-agent.service"),
+            ("systemd:user", "AI-EDR-Agent"),
+        ] {
+            let action = ActuatorAction::RemovePersistence {
+                source: source.into(),
+                name: name.into(),
+            };
+            let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
+            assert!(err.contains("self-protection"), "{source}/{name}: {err}");
+        }
+    }
 }

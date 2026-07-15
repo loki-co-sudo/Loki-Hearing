@@ -185,6 +185,33 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("suspend_process", log_text)
         Path(audit.path).unlink(missing_ok=True)
 
+    def test_action_targeting_agent_controller_itself_is_rejected(self):
+        # 自己保護: LLMがLayer2(agent_controller)自身のPIDをsuspend/killしようとしても、
+        # ポリシー判定・センサー呼び出しより前に無条件で拒否されること。
+        # (LLMがEDR自身を「不審な常駐プロセス」と誤判定し、Layer1をSIGSTOPして
+        # システム全体が機能停止した実障害の再発防止テスト)
+        sensor = SensorClient(f"http://127.0.0.1:{TEST_PORT}", token="mock-token-for-testing-only")
+        own_pid = os.getpid()
+
+        llm = ScriptedLLM(
+            [
+                _tool_call("c1", "suspend_process", {
+                    "pid": own_pid, "image_path": "/usr/bin/python3", "reason": "suspicious persistent process"
+                }),
+                _tool_call("c2", "conclude_cycle", {"summary": "handled", "overall_risk": "low"}),
+            ]
+        )
+        audit = AuditLog(str(REPO_ROOT / "tests" / "_tmp_audit4.jsonl"))
+        config = self._config(autonomy_level="auto_safe")
+
+        run_cycle(sensor, llm, audit, config, system_prompt="test system prompt")
+
+        log_text = Path(audit.path).read_text()
+        self.assertIn('"decision": "rejected_self_protection"', log_text)
+        self.assertNotIn("action_executed", log_text)
+        self.assertNotIn("pending_approval", log_text)
+        Path(audit.path).unlink(missing_ok=True)
+
     def test_circuit_breaker_blocks_after_limit(self):
         sensor = SensorClient(f"http://127.0.0.1:{TEST_PORT}", token="mock-token-for-testing-only")
         malicious_path = r"C:\Users\Public\svchost.exe"

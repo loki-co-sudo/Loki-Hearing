@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx
 import yaml
 from dotenv import load_dotenv
 from pydantic import ValidationError
@@ -257,6 +258,18 @@ def run_cycle(
             action_name = action_dict["action"]
             audit.llm_decision(snapshot.snapshot_id, reason, [action_dict])
 
+            # 自己保護: Layer2(このプロセス)自身を対象にしたアクションは実行も承認待ちもさせない。
+            # LLMがEDR自身を「不審な常駐プロセス」と誤判定する事例が実際に発生したため、
+            # ポリシー判定より前に無条件で拒否する(Layer1側の自己保護と対になる。safety.rs参照)。
+            if action_dict.get("pid") == os.getpid():
+                audit.policy_gate(action_dict, "rejected_self_protection", reason)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": result.call_id,
+                    "content": "REJECTED: this pid is the AI-EDR agent controller itself (self-protection)",
+                })
+                continue
+
             decision = decide(action_name, level)
             audit.policy_gate(action_dict, decision.value, reason)
 
@@ -376,12 +389,26 @@ def main() -> None:
                 # ネットワーク不通等で自動更新チェックに失敗しても、既存のモデルIDで動作を継続する。
                 print("[警告] モデルカタログの自動更新チェックに失敗しました。前回のモデルで続行します。", file=sys.stderr)
 
-            snapshot_id = run_cycle(sensor, llm, audit, config, system_prompt, pending_queue)
-            status.update(
-                last_snapshot_id=snapshot_id,
-                last_cycle_at=datetime.now(timezone.utc).isoformat(),
-                cycles_completed=status.snapshot()["cycles_completed"] + 1,
-            )
+            # センサー(Layer1)と通信できなくてもプロセスは落とさない。落とすとGUI向け
+            # control_apiまで一緒に死に、GUIが「接続できません」になり状況確認も復旧操作も
+            # できなくなる。エージェントは生き続け、次のサイクルで再試行する。
+            try:
+                snapshot_id = run_cycle(sensor, llm, audit, config, system_prompt, pending_queue)
+                status.update(
+                    last_snapshot_id=snapshot_id,
+                    last_cycle_at=datetime.now(timezone.utc).isoformat(),
+                    cycles_completed=status.snapshot()["cycles_completed"] + 1,
+                )
+            except httpx.HTTPError as e:
+                if args.once:
+                    raise
+                audit.sensor_unreachable(f"{type(e).__name__}: {e}")
+                print(
+                    f"[警告] センサー(Layer1)との通信に失敗しました: {type(e).__name__}: {e}\n"
+                    "Layer1(ai-edr-sensor.service)が起動しているか確認してください。"
+                    f"{config['polling']['interval_seconds']}秒後に再試行します。",
+                    file=sys.stderr,
+                )
             if args.once:
                 break
             time.sleep(config["polling"]["interval_seconds"])
