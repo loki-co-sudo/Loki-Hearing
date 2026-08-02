@@ -47,6 +47,32 @@ class BuildCatalogTest(unittest.TestCase):
         llama = catalog["meta-llama"]["llama"]
         self.assertTrue(llama["is_free"])
 
+    def test_free_variant_wins_tie_with_paid_variant_at_same_created(self):
+        # 回帰テスト: 無料版・有料版が同時刻に公開された場合、Pythonのmax()の既定動作
+        # (同点なら並びの先頭を返す)により、OpenRouterのAPIレスポンス順で先に並びがちな
+        # 有料版だけが"latest"として残り、無料版が選択肢から消えていた実際の不具合
+        # (google/gemma-4-31b-it:free 等で発生)の再現テスト。
+        models = [
+            {"id": "google/gemma-test-it", "name": "Gemma Test", "created": 1_800_000_000, "context_length": 8000},
+            {"id": "google/gemma-test-it:free", "name": "Gemma Test (free)", "created": 1_800_000_000, "context_length": 8000},
+        ]
+        catalog = build_catalog(models)
+        info = catalog["google"]["gemma-test"]
+        self.assertTrue(info["is_free"], f"expected free variant to win the tie, got {info['latest_model_id']}")
+        self.assertEqual(info["latest_model_id"], "google/gemma-test-it:free")
+
+    def test_free_variant_does_not_win_when_older(self):
+        # 有料版の方が後から公開された(createdが新しい)場合は、通常通り有料版が選ばれる
+        # べきで、無料版を機械的に優先するわけではないことを確認する。
+        models = [
+            {"id": "google/gemma-test-it:free", "name": "Gemma Test (free)", "created": 1_700_000_000, "context_length": 8000},
+            {"id": "google/gemma-test-it", "name": "Gemma Test", "created": 1_800_000_000, "context_length": 8000},
+        ]
+        catalog = build_catalog(models)
+        info = catalog["google"]["gemma-test"]
+        self.assertFalse(info["is_free"])
+        self.assertEqual(info["latest_model_id"], "google/gemma-test-it")
+
     def test_list_choices_orders_major_providers_first(self):
         catalog = build_catalog(SAMPLE_MODELS)
         choices = list_choices(catalog)

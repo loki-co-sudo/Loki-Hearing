@@ -121,7 +121,15 @@ def build_catalog(raw_models: list[dict]) -> dict[str, dict[str, dict]]:
 
     catalog: dict[str, dict[str, dict]] = {}
     for (provider, series), models in groups.items():
-        latest = max(models, key=lambda m: m.get("created", 0))
+        # createdが同時刻(=同じモデルの無料版/有料版が同時公開)の場合、Pythonのmax()は
+        # 「並びの中で最初に出てきた方」を返す既定挙動があり、OpenRouterのAPIレスポンスでは
+        # 有料版が無料版より先に並ぶことが多いため、無料版が"latest"から漏れて選択肢一覧に
+        # 出てこなくなっていた(実際にgoogle/gemma-4-31b-it:free等で発生)。
+        # createdを主キーに、同点なら`:free`を優先するタイブレークを加えて解消する。
+        latest = max(
+            models,
+            key=lambda m: (m.get("created", 0), str(m.get("id", "")).endswith(":free")),
+        )
         agentic_index = (latest.get("benchmarks") or {}).get("artificial_analysis", {}).get("agentic_index")
         info = SeriesInfo(
             provider=provider,

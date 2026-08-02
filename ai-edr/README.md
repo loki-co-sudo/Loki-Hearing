@@ -435,6 +435,14 @@ Windowsは `agent_controller\refresh_models.bat`、Linuxは `agent_controller/re
 最後に実際に使えていたモデルIDへ自動フォールバックし、動作が止まらないようにしています
 (その場合はコンソールに警告が表示されるので、`setup_wizard.py`で選び直すことを推奨)。
 
+**無料版/有料版の同時公開への対応**: OpenRouterは同じモデルの無料版(`:free`サフィックス)と
+有料版を同時刻(`created`が同一)で公開することがある。「シリーズごとに一番新しいものだけ残す」
+グルーピングで単純に`max(created)`を取ると、Pythonの`max()`は同点の場合「並びの先頭に
+出てきた方」を返す仕様があり、OpenRouterのAPIレスポンスでは有料版が先に並ぶことが多いため、
+無料版だけが選択肢から消えてしまう不具合があった(`google/gemma-4-31b-it:free`等で発生し、
+「無料モデルが選択肢に見当たらない」という指摘を受けて発覚)。`created`が同点の場合は
+`:free`側を優先するようタイブレークを追加して解消した。
+
 **選択肢からの性能足切り**: OpenRouterの各モデルには、Artificial Analysis社による独立
 ベンチマークスコア(`benchmarks.artificial_analysis`、全モデルの一部のみ収載)が付随することが
 あり、その中の`agentic_index`(複数ステップのtool呼び出しを伴うエージェント的タスクへの適性)を
