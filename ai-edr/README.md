@@ -50,6 +50,58 @@ gui/               任意: Tauri製デスクトップGUI(状態確認・承認�
 tests/             Windows無しで安全ゲートを検証する結合テスト(モックLayer1を使用)
 ```
 
+## このツールは業界的には何と呼ばれるものか
+
+「AIの警備員」を、セキュリティ業界の用語で説明するとどうなるか、少し掘り下げておく。
+製品を探したり、他の人に説明したりするときの手がかりとして使ってほしい。
+
+### 全体としての分類: EDR (Endpoint Detection and Response)
+
+「パソコン(エンドポイント)上のプロセス・永続化設定・ネットワーク接続を継続的に監視し、
+不審な挙動を検知(Detection)したら隔離・強制終了・永続化除去といった対応(Response)を行う」
+という機能セットは、業界で **EDR** と呼ばれる製品カテゴリそのもの。市販製品では
+CrowdStrike Falcon、SentinelOne、Microsoft Defender for Endpoint、Carbon Black などが
+同じ括りに入る。従来の「ウイルス対策ソフト(AV)」が既知の悪性ファイルのパターン(シグネチャ)
+照合が中心だったのに対し、EDRは**挙動**(どのプロセスが・何を・誰の子として実行したか)を見て
+判断する点が特徴で、このツールの`triage.py`(署名・親子関係・コマンドラインパターンの分析)や
+`safety.rs`(実行時の再検証)はまさにEDRの標準的な設計要素にあたる。
+
+- **Layer1(`sensor_actuator`、Rust、root権限)** はEDR用語でそのまま
+  **「センサー」+「アクチュエーター」**と呼ばれる。テレメトリ(何が起きているかの情報)を
+  集める役目(センサー)と、実際に対処アクションを実行する役目(アクチュエーター)を
+  分離するのは、業界標準の設計。分離する理由は、判断ロジック(バグが入りやすい・
+  変更頻度が高い)と実行権限(誤動作時の被害が大きい)を切り離し、判断側がどれだけ
+  暴走しても実行側の最終防波堤(このツールでは`safety.rs`)が物理的に操作を止められる
+  ようにするため。
+
+### 判断エンジンにLLMを使う部分: Agentic AI SOC / AIセキュリティアナリスト
+
+従来のEDR/SIEM(ログ集約・相関分析システム)は「ルールベースの検知 + 人間のSOC
+(Security Operations Center)アナリストが最終判断」という構成が一般的だった。
+これに対し、この`agent_controller`のように**LLMが所見を読んで自律的に(または人間の承認を
+得て)対処アクションを選ぶ**仕組みは、2024年頃から業界で **"Agentic SOC"** /
+**"AI SOC Analyst"** / **"Autonomous Security Agent"** と呼ばれ始めている比較的新しい
+カテゴリで、Dropzone AI、Radiant Security、Torq HyperSOC、Microsoft Security Copilot
+などが同種の製品にあたる。「LLMを判断エンジンに使ったEDR」は、業界で名前が固まりつつある
+このジャンルの自作版、という位置づけになる。
+
+### 個別機能の呼び名
+
+| このツールでの実装 | 業界での呼び名・補足 |
+|---|---|
+| `quarantine_file` | **検疫/隔離(quarantine)**。AV/EDRの最も基本的な対処で、「削除」ではなく「実行不可能な場所へ退避」させる可逆な操作を指す。 |
+| `suspend_process` | **封じ込め(containment)のうち可逆なもの("soft containment")**。プロセスを終了させずに凍結するだけなので、誤検知だった場合に被害なく元に戻せる。 |
+| `kill_tree` | **封じ込めのうち不可逆なもの("hard containment")**。子孫プロセスも含めて根絶する。EDR業界では"process tree kill"とも呼ぶ。 |
+| `remove_persistence` | **永続化の除去(persistence eradication)**。MITRE ATT&CK([mitre.org](https://attack.mitre.org/))というマルウェアの攻撃手口を体系化した業界標準の分類体系では、この種の再起動後の生存戦略全般を**Persistence**という戦術(Tactic)としてまとめている。 |
+| `revalidate_against_snapshot`(実行直前の再照合) | 直訳できる定訳は無いが、AIエージェント分野では**evidence binding**(判断根拠となったデータへアクションを紐付け、根拠が無い/古いアクションを拒否する仕組み)と呼ばれる考え方に近い。LLMの**ハルシネーション**(存在しない事実をもっともらしく生成する現象)対策として、AIエージェントにOS操作をさせる設計では特に重要視される。 |
+| `autonomy_level`(observe/suggest/auto_safe/full_auto) | **自律レベル**。自動運転のSAEレベル(レベル0〜5)分類と同じ発想で、セキュリティ業界では **human-in-the-loop**(人間が都度承認)・**human-on-the-loop**(人間は監視のみで基本自動)・**full autonomous response**(完全自動)という区分がよく使われる。 |
+| `CircuitBreaker`(暴走検知で停止) | ソフトウェア工学一般の**サーキットブレーカーパターン**(Michael Nygard著『Release It!』や、Netflixの障害対応ライブラリHystrixで広まった)を、セキュリティ自動化の暴走対策に転用したもの。SOAR(後述)の文脈では**「ガードレール」「blast radius(被害範囲)の制限」**とも呼ばれる。 |
+| 破壊的操作の自動実行前の人間承認 + GUIでの一覧・承認/却下 | **SOAR (Security Orchestration, Automation and Response)** というカテゴリの中核機能。複数の検知源をまとめ、対処を自動化しつつ人間の判断ポイント(この製品では承認待ちキュー)を残す設計思想。 |
+
+まとめると、このツールは「**EDR(検知・対応の型) + SOAR(自動化・人間承認の型) + LLMエージェント
+(判断エンジン)**」を組み合わせた、**Agentic AI EDR/SOC**とでも呼べるジャンルのソフトウェアを
+自作している、という位置づけになる。
+
 ## できること / 安全設計のポイント
 
 - プロセスツリー・永続化ポイント(Windows: Runキー / Linux: systemd・cron・rc.local・XDG autostart)・
@@ -59,7 +111,11 @@ tests/             Windows無しで安全ゲートを検証する結合テスト
   (`low_risk_process_count_excluded`)。プロセスのコマンドライン(Linux: `/proc/[pid]/cmdline`)にも
   難読化パターンの検知を適用し、digestに含める件数にも上限を設けている。
 - system_prompt(LLMへの指示文)はWindows/Linux両対応の内容になっており、実行時に検知したOS種別を
-  動的に追記する(`main.py::detected_os_label`)。
+  動的に追記する(`main.py::detected_os_label`)。また、tool呼び出しの`reason`と
+  `conclude_cycle`の`summary`は必ず日本語で書くよう明示的に指示している
+  (`prompts/system_prompt.txt`)。監査ログやGUIの「承認待ちアクション」に表示される
+  判断根拠の説明文を日本語話者が読めるようにするため(英語で出力するモデルがあり、
+  GUIで判別できないという指摘を受けて追加)。
 - LLMの判断は自律レベル(`observe`/`suggest`/`auto_safe`/`full_auto`)によってゲートされ、
   既定(`auto_safe`)では **suspend(一時停止)・quarantine(隔離)のみ自動実行**、
   **kill・永続化削除は人間承認が必須**。人間承認が必要なアクションはGUIの「承認待ちアクション」に

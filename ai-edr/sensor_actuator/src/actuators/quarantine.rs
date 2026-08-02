@@ -206,9 +206,12 @@ mod linux {
     }
 
     /// `original_mode`が記録されていればそれを復元し、無ければ(隔離時にメタデータが
-    /// 取れなかった古いエントリ等)保守的に0o644へ倒す。
+    /// 取れなかった古いエントリ等)0o755へ倒す。quarantine_fileの対象は実質的に常に
+    /// 実行ファイルであり、0o644(実行権限無し)を既定にすると「復元したのに実行できない」
+    /// 事故になる(実際に古いエントリの復元で踏んだ)。データファイルに対して実行権限が
+    /// 余分に付くリスクより、実行ファイルの復元が壊れているリスクの方が実害が大きい。
     pub fn restore(quarantined_path: &str, original_path: &str, original_mode: Option<u32>) -> ExecuteResult {
-        let mode = original_mode.unwrap_or(0o644);
+        let mode = original_mode.unwrap_or(0o755);
         let _ = std::fs::set_permissions(quarantined_path, std::fs::Permissions::from_mode(mode));
         let ok = move_file(Path::new(quarantined_path), Path::new(original_path)).is_ok();
         ExecuteResult { ok, message: format!("restore to '{original_path}': ok={ok}"), backup_path: None }
