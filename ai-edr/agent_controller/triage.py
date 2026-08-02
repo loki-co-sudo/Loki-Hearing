@@ -18,6 +18,11 @@ import httpx
 from eventlog_summary import summarize_events
 from schemas import PersistenceEntry, ProcessInfo, Snapshot
 
+# 決定論的シグナルが何も無いプロセスに付ける汎用理由。build_digestとmain.pyの両方で
+# 同じ文字列を参照する必要があるため、ここを唯一の定義箇所にする(以前は文字列が
+# 両ファイルに別々にハードコードされており、片方だけ変更するとズレる恐れがあった)。
+GENERIC_PROCESS_REASON = "no deterministic signal; needs LLM review"
+
 # VirusTotal Public API の既定レート制限(4 req/分)を踏まえた、1サイクルあたりの
 # 既定照会上限。config.yaml の triage.max_virustotal_lookups_per_cycle で上書きできる。
 DEFAULT_MAX_VT_LOOKUPS_PER_CYCLE = 4
@@ -86,6 +91,13 @@ class TriageDigest:
     low_risk_process_count: int
     network: list
     events: list
+    # GENERIC_PROCESS_REASON以外の実質的な根拠が一切無いプロセスのpid/image_path。
+    # 「未署名で目立った異常も無いだけ」のプロセスに対してquarantine_file等の破壊的操作を
+    # autonomy_level任せで自動実行させないための判定材料としてmain.py側から参照する
+    # (P0-1: claude/pet等、実害の兆候が無い大きい未署名バイナリが手当たり次第
+    # 誤検疫されていた根本原因への対処)。
+    weak_evidence_pids: set[int] = field(default_factory=set)
+    weak_evidence_image_paths: set[str] = field(default_factory=set)
 
 
 def _is_kernel_thread(p: ProcessInfo) -> bool:
@@ -209,6 +221,8 @@ def build_digest(
     low_risk_count = 0
     vt_lookups_used = 0
     vt_rate_limited = False
+    weak_evidence_pids: set[int] = set()
+    weak_evidence_image_paths: set[str] = set()
 
     for p in snapshot.processes:
         if _is_kernel_thread(p):
@@ -241,11 +255,21 @@ def build_digest(
             if vt_count:
                 reasons.append(f"virustotal: {vt_count} engines flagged this hash as malicious/suspicious")
 
-        if reasons:
-            suspicious_processes.append(ProcessFinding(process=p, reasons=reasons, vt_malicious_count=vt_count))
-        else:
+        if not reasons:
             # 署名なしでも異常なしなら「保留」としてLLMに軽く見せる(除外しすぎない)
-            suspicious_processes.append(ProcessFinding(process=p, reasons=["no deterministic signal; needs LLM review"]))
+            reasons = [GENERIC_PROCESS_REASON]
+        suspicious_processes.append(ProcessFinding(process=p, reasons=reasons, vt_malicious_count=vt_count))
+
+        # 「実質的な根拠」の有無を判定する。signature_status=Unsigned/Invalid/CheckFailed
+        # だけ(+GENERIC_PROCESS_REASON)は、devマシンでは大半の未パッケージ実行ファイルが
+        # 該当してしまう極めて弱いシグナルであり、実際にclaude-codeの248MBバイナリや
+        # 無関係な35MBバイナリ(pet)がこれだけを根拠に自動でquarantine_fileされる事故が
+        # 起きた(P0-1)。parent-child異常・command_lineパターン一致・VT検知のような
+        # 「行動based」の根拠が1つも無い場合だけをweak_evidenceとして記録し、
+        # main.py側でquarantine_file等の自動実行を止める材料にする。
+        if all(r == GENERIC_PROCESS_REASON or r.startswith("signature_status=") for r in reasons):
+            weak_evidence_pids.add(p.pid)
+            weak_evidence_image_paths.add(p.image_path.lower())
 
     suspicious_persistence: list[PersistenceFinding] = []
     for entry in snapshot.persistence:
@@ -258,4 +282,6 @@ def build_digest(
         low_risk_process_count=low_risk_count,
         network=snapshot.network,
         events=summarize_events(snapshot.events),
+        weak_evidence_pids=weak_evidence_pids,
+        weak_evidence_image_paths=weak_evidence_image_paths,
     )

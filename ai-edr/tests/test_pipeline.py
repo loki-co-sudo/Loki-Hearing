@@ -212,6 +212,35 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn("pending_approval", log_text)
         Path(audit.path).unlink(missing_ok=True)
 
+    def test_weak_evidence_unsigned_process_requires_approval_for_quarantine(self):
+        # 回帰テスト(P0-1のミニチュア再現): 未署名というだけで他に何の異常シグナルも
+        # 無いプロセス(pid 7777, malware_masqueradeシナリオ参照)をquarantine_fileしようと
+        # した場合、autonomy_level=auto_safeであっても自動実行させず人間承認待ちに
+        # 降格すること。実際にclaude-codeの248MBバイナリや無関係な35MBバイナリ(pet)が
+        # これだけを根拠に自動検疫され起動不能・システム不安定化した事故の再発防止。
+        sensor = SensorClient(f"http://127.0.0.1:{TEST_PORT}", token="mock-token-for-testing-only")
+        snapshot_probe = sensor.get_snapshot()
+        benign_unsigned = next(p for p in snapshot_probe.processes if p.pid == 7777)
+
+        llm = ScriptedLLM(
+            [
+                _tool_call("c1", "quarantine_file", {
+                    "path": benign_unsigned.image_path, "reason": "unsigned binary, unclear origin"
+                }),
+                _tool_call("c2", "conclude_cycle", {"summary": "handled", "overall_risk": "low"}),
+            ]
+        )
+        audit = AuditLog(str(REPO_ROOT / "tests" / "_tmp_audit5.jsonl"))
+        config = self._config(autonomy_level="auto_safe")
+
+        run_cycle(sensor, llm, audit, config, system_prompt="test system prompt")
+
+        log_text = Path(audit.path).read_text()
+        self.assertIn('"decision": "require_approval"', log_text)
+        self.assertIn("pending_approval", log_text)
+        self.assertNotIn("action_executed", log_text)
+        Path(audit.path).unlink(missing_ok=True)
+
     def test_circuit_breaker_blocks_after_limit(self):
         sensor = SensorClient(f"http://127.0.0.1:{TEST_PORT}", token="mock-token-for-testing-only")
         malicious_path = r"C:\Users\Public\svchost.exe"

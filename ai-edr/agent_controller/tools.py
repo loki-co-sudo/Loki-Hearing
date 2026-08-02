@@ -74,6 +74,8 @@ TOOL_SCHEMAS = [
             "name": "quarantine_file",
             "description": (
                 "不審なファイルを削除せず隔離フォルダへ移動し、実行不可能な状態にする(可逆)。"
+                "既にそのファイルを実行中のプロセスが残っていた場合は、SIGSTOPで一時停止させる"
+                "(SIGKILLで終了はさせない。誤検知だった場合はresume_processで元に戻せる)。"
             ),
             "parameters": {
                 "type": "object",

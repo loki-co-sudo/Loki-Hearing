@@ -69,7 +69,31 @@ tests/             Windows無しで安全ゲートを検証する結合テスト
 - **自己保護**: LLMがAI-EDR自身を「不審なプロセス」と誤判定しても、自分自身を止められない。
   Layer1は自プロセスへのsuspend/killと、AI-EDR自身のサービス登録(`ai-edr-sensor`/`ai-edr-agent`)への
   remove_persistenceを無条件で拒否し(`safety.rs`)、Layer2も自プロセスPIDを対象とするアクションを
-  ポリシー判定前に拒否する(`main.py`)。
+  ポリシー判定前に拒否する(`main.py`)。`quarantine_file`はpidを持たずpathだけを対象にするため、
+  Layer1は自身の実行ファイルパス(`std::env::current_exe()`)との一致もチェックする
+  (`safety::is_self_path`)。
+- **多重隔離ガード**: `rename(2)`は同一ファイルシステム上ではinodeを保ったまま移動するため、
+  移動前からそのファイルを実行し続けていたプロセスは`/proc/[pid]/exe`が移動先を指したまま
+  動作を継続してしまい、次のポーリングで「移動先パス」が新しい不審ファイルとして再度隔離され、
+  `foo.quarantined.quarantined.quarantined...`のように無限にネストする自己ループが起き得る
+  (実際に発生した事故)。これを防ぐため、(1) 隔離先が既に隔離ディレクトリ配下なら
+  safety.rs / quarantine.rsの両方で二重に拒否し、(2) Linuxでは隔離(移動+chmod 0)後もなお
+  同じファイルを実行しているプロセスが残っていればSIGSTOPで凍結する(`quarantine.rs`)。
+  killではなくSIGSTOPを使うのは、quarantine_fileが「可逆」という前提でAUTO_SAFEから自動実行
+  可能に設計されているため(不可逆にkillしてしまうとkill_tree相当になり、その前提が崩れる)。
+  凍結したプロセスは誤検知と分かればresume_processで元に戻せる。
+- `quarantine_file`のtargetパスも、SuspendProcess/KillTreeのpid+image_path再照合と同様に、
+  直近のスナップショットに存在するいずれかのプロセスの`image_path`と一致するかを
+  Layer1側で必ず再検証する(このEDRは独立したファイルスキャナを持たず、「不審なファイル」は
+  常にプロセスのimage_pathとして観測されるため)。一致しないpathはLLMの幻覚または
+  古いデータとみなして拒否する(`safety.rs`)。
+- **弱い根拠での自動実行を抑止**: 未署名(Unsigned/CheckFailed)というだけで、親子関係の異常・
+  command_lineの難読化パターン・VirusTotal検知のような「行動based」の根拠が一切無いプロセスは、
+  `autonomy_level: auto_safe`であっても`quarantine_file`/`kill_tree`/`suspend_process`を
+  自動実行させず人間承認待ちに降格する(`triage.py`の`weak_evidence_*` / `main.py`の
+  `_has_only_weak_evidence`)。devマシンでは未パッケージの実行ファイル(自作ツール、
+  npmでグローバルインストールしたCLI等)の大半が「未署名」というだけで該当してしまうため、
+  署名の有無単体は破壊的操作の根拠として弱すぎる、という実際の誤検疫事故を踏まえた対策。
 - Layer2はセンサー(Layer1)と通信できなくてもクラッシュせず動き続ける。通信失敗は監査ログに
   `sensor_unreachable`として記録し、次のポーリング周期で自動的に再試行する。これによりLayer1停止中でも
   GUI向け制御APIは生きており、GUIから状態確認・設定変更ができる(以前はLayer1停止中にLayer2が
@@ -79,6 +103,11 @@ tests/             Windows無しで安全ゲートを検証する結合テスト
 - 破壊的操作には自動バックアップ(Windows: レジストリ値のエクスポート、Linux: 該当ファイル/行の
   JSONバックアップ。隔離はいずれもファイル移動のみで削除しない)。
 - サーキットブレーカーで暴走(短時間の大量アクション)を検知したら停止し人間確認を要求する。
+  トリップ状態は`state_dir()`(Linux: `/var/lib/ai-edr`)配下の`circuit_breaker_tripped`
+  ファイルとして永続化されるため、サービスがクラッシュ再起動してもトリップは解除されない
+  (以前はインメモリ状態のみだったため、クラッシュ→再起動を繰り返すシナリオでブレーカーが
+  一度も作動しないまま暴走が続く抜け道があった)。解除するには、原因を確認したうえで
+  このファイルを手動で削除する。
 - GUI向け制御API(`control_api.py`)もLayer1と同様にBearerトークン認証を要求する。loopback bind
   だけでは同一ホストの他ユーザー/他プロセスからの承認/却下を防げないため、GUIだけが知り得る
   トークンファイルを要求する多層防御になっている。
@@ -419,6 +448,12 @@ cargo build --release
   誤って`quarantine_file`されるおそれがある(実際にClaude Codeのバイナリが誤検疫され
   起動不能になった事故を受けて追加)。パスの断片一致で判定するため、nvmでNode.jsの
   バージョンが変わってもパスの前半が変化するだけで除外が壊れないようにしている。
+- **Windowsの隔離(`quarantine.rs::win::quarantine`)は、ファイルを`C:\AI_Quarantine`へ
+  移動するのみでACL/実行権限の変更を一切行わない**(Linux側は`chmod 0`で実行・読み取り不可に
+  している)。そのため隔離後もダブルクリックやコマンドラインからの再実行が可能な状態が残る。
+  Linux開発機での動作確認を優先したため今回は未対応。Windows環境で運用する場合は、
+  移動後に対象ファイルのACLを剥奪する(例: 全ユーザーの実行権限を明示的に拒否する)対応を
+  別途行うことを推奨する。
 - **ファイルハッシュ計算**は、ネットワークマウントやセキュリティ監視ツールの介入等で
   読み取りが異常に遅延・停止するケースに備え、1ファイルあたり最大5秒でタイムアウトし、
   タイムアウトした場合はハッシュ無し(`sha256: null`)として処理を続ける

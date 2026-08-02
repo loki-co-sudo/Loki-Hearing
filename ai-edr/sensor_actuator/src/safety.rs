@@ -100,6 +100,24 @@ pub fn is_self_pid(pid: u32) -> bool {
     pid == std::process::id()
 }
 
+/// 自己保護: QuarantineFile はpidを持たずpathだけを対象にするアクションのため、
+/// is_self_pid では守れない。ai-edr自身の実行ファイル(このプロセスをexecした実体)を
+/// std::env::current_exe() で取得し、大文字小文字を無視して比較する
+/// (実際にLLMがsensor_actuator/agent_controller自身のバイナリをquarantine_fileの対象に
+/// 挙げ、EDRが自分自身を隔離してクラッシュループする事例が発生したため追加)。
+/// current_exe()取得に失敗した場合は「保護できない」側に倒さず false を返す
+/// (誤ってfalseにすることの方が、誤って全てのquarantineを拒否するより安全)。
+pub fn is_self_path(path: &str) -> bool {
+    let Ok(self_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let target = std::path::Path::new(path);
+    match (self_exe.canonicalize(), target.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => self_exe.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()),
+    }
+}
+
 /// 自己保護: AI-EDR自身のサービス登録(Layer1のai-edr-sensor / Layer2のai-edr-agent)を
 /// remove_persistence の対象にできない。source(systemd:system/systemd:user等)を問わず拒否する。
 fn is_edr_own_service(name: &str) -> bool {
@@ -159,6 +177,28 @@ pub fn revalidate_against_snapshot(action: &ActuatorAction, snapshot: &Snapshot)
             if is_protected_path(path) {
                 return Err(format!("path '{path}' is protected and cannot be quarantined"));
             }
+            if is_self_path(path) {
+                return Err(format!(
+                    "path '{path}' is the AI-EDR sensor/actuator's own executable (self-protection)"
+                ));
+            }
+            if crate::actuators::quarantine::is_already_quarantined(path) {
+                return Err(format!(
+                    "path '{path}' is already inside the quarantine directory; refusing nested re-quarantine"
+                ));
+            }
+            // SuspendProcess/KillTreeと同様、LLMが挙げたtargetが実際に直近のスナップショットに
+            // 存在するかを再検証する(ハルシネーション・古いデータ対策)。QuarantineFileの
+            // 「不審なファイル」はこのEDRの設計上、常にsnapshotのprocesses[].image_pathとして
+            // 観測されたものに限られる(独立したファイルスキャナは持たない)ため、
+            // どのプロセスのimage_pathとも一致しないpathはLLMの幻覚として拒否する。
+            if !snapshot.processes.iter().any(|p| p.image_path.eq_ignore_ascii_case(path)) {
+                return Err(format!(
+                    "path '{path}' does not match any process image_path in snapshot {} \
+                     (possible hallucination or stale data)",
+                    snapshot.snapshot_id
+                ));
+            }
             Ok(())
         }
         ActuatorAction::RemovePersistence { source, name } => {
@@ -186,6 +226,7 @@ pub struct CircuitBreaker {
     inner: Mutex<CircuitBreakerState>,
     max_destructive_actions: usize,
     window: Duration,
+    marker_path: std::path::PathBuf,
 }
 
 struct CircuitBreakerState {
@@ -193,12 +234,45 @@ struct CircuitBreakerState {
     tripped: bool,
 }
 
+/// トリップ状態を書き残すマーカーファイル。存在する限りトリップ状態を維持する。
+/// クラッシュループ(例: 自己検疫による再起動)ではプロセスのメモリ状態が毎回失われるため、
+/// インメモリのフラグだけでは「再起動すればトリップが解除される」抜け道になり、
+/// 実際にこれが原因で22000回超のクラッシュ再起動が起きた事例がある。
+/// 解除には人間がこのファイルを削除する操作を必須にする(README参照)。
+fn trip_marker_path() -> std::path::PathBuf {
+    crate::platform::state_dir().join("circuit_breaker_tripped")
+}
+
+fn persist_trip(path: &std::path::Path, reason: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let body = format!("tripped_at={}\nreason={reason}\n", chrono::Utc::now().to_rfc3339());
+    let _ = std::fs::write(path, body);
+}
+
 impl CircuitBreaker {
     pub fn new(max_destructive_actions: usize, window: Duration) -> Self {
+        Self::with_marker_path(max_destructive_actions, window, trip_marker_path())
+    }
+
+    /// マーカーファイルのパスを外から指定できる版。本番では `new()` が
+    /// `trip_marker_path()`(state_dir配下の固定パス)を使うが、テストでは
+    /// 実際に `/var/lib/ai-edr` 等へ書き込めない(非root)ため、tempdir配下の
+    /// パスを注入して永続化ロジックを検証できるようにする。
+    fn with_marker_path(max_destructive_actions: usize, window: Duration, marker_path: std::path::PathBuf) -> Self {
+        let already_tripped = marker_path.exists();
+        if already_tripped {
+            log::error!(
+                "circuit breaker trip marker found at {marker_path:?}; starting in tripped state. \
+                 A human must review and delete this file to resume automated actions."
+            );
+        }
         Self {
-            inner: Mutex::new(CircuitBreakerState { timestamps: Vec::new(), tripped: false }),
+            inner: Mutex::new(CircuitBreakerState { timestamps: Vec::new(), tripped: already_tripped }),
             max_destructive_actions,
             window,
+            marker_path,
         }
     }
 
@@ -212,24 +286,32 @@ impl CircuitBreaker {
     }
 
     /// 呼ぶたびに破壊的操作を1件記録し、閾値超過なら Err を返してそれ以降の実行を止める。
-    /// 一度 trip したらプロセス再起動(サービス再起動)まで解除しない = 人間の介入を強制する。
+    /// 一度 trip したらトリップマーカーファイルをファイルシステム上に残すため、
+    /// プロセス/サービスを再起動しても解除されない。解除には人間がそのファイルを
+    /// 削除する操作を必須にする(クラッシュループでインメモリ状態がリセットされ続けても
+    /// 保護が効き続けるようにするため)。
     pub fn record_and_check(&self, action: &ActuatorAction) -> Result<(), String> {
         if !Self::is_destructive(action) {
             return Ok(());
         }
         let mut state = self.inner.lock().unwrap();
         if state.tripped {
-            return Err("circuit breaker is tripped; restart the service after human review".into());
+            return Err(format!(
+                "circuit breaker is tripped; delete {:?} after human review to resume",
+                self.marker_path
+            ));
         }
         let now = Instant::now();
         state.timestamps.retain(|t| now.duration_since(*t) <= self.window);
         state.timestamps.push(now);
         if state.timestamps.len() > self.max_destructive_actions {
             state.tripped = true;
-            return Err(format!(
+            let reason = format!(
                 "circuit breaker tripped: >{} destructive actions within {:?}",
                 self.max_destructive_actions, self.window
-            ));
+            );
+            persist_trip(&self.marker_path, &reason);
+            return Err(reason);
         }
         Ok(())
     }
@@ -328,5 +410,84 @@ mod tests {
             let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
             assert!(err.contains("self-protection"), "{source}/{name}: {err}");
         }
+    }
+
+    #[test]
+    fn quarantine_of_own_executable_is_rejected() {
+        let snap = snapshot_with(Vec::new());
+        let self_exe = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let action = ActuatorAction::QuarantineFile { path: self_exe };
+        let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
+        assert!(err.contains("self-protection"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn quarantine_of_path_present_in_snapshot_is_allowed() {
+        let snap = snapshot_with(vec![ProcessInfo {
+            pid: 9999,
+            ppid: 1,
+            name: "some-malware".into(),
+            image_path: "/tmp/some-malware".into(),
+            command_line: String::new(),
+            signature_status: SignatureStatus::Unsigned,
+            signer: None,
+            sha256: None,
+        }]);
+        let action = ActuatorAction::QuarantineFile { path: "/tmp/some-malware".into() };
+        assert!(revalidate_against_snapshot(&action, &snap).is_ok());
+    }
+
+    #[test]
+    fn quarantine_of_path_absent_from_snapshot_is_rejected() {
+        // ハルシネーション/古いデータ対策: LLMが挙げたpathがどのプロセスのimage_pathとも
+        // 一致しない場合は拒否する(SuspendProcess/KillTreeのpid+image_path再照合と同趣旨)。
+        let snap = snapshot_with(Vec::new());
+        let action = ActuatorAction::QuarantineFile { path: "/tmp/some-malware".into() };
+        let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
+        assert!(err.contains("does not match any process"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn quarantine_of_already_quarantined_path_is_rejected() {
+        let snap = snapshot_with(Vec::new());
+        let nested = crate::actuators::quarantine::quarantine_root().join("foo.quarantined");
+        let action = ActuatorAction::QuarantineFile { path: nested.to_string_lossy().to_string() };
+        let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
+        assert!(err.contains("already"), "unexpected error: {err}");
+    }
+
+    fn unique_temp_path(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("ai-edr-test-breaker-{label}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn circuit_breaker_without_marker_starts_untripped() {
+        let marker = unique_temp_path("clean");
+        let breaker = CircuitBreaker::with_marker_path(5, Duration::from_secs(60), marker.clone());
+        let action = ActuatorAction::QuarantineFile { path: "/tmp/does-not-matter".into() };
+        assert!(breaker.record_and_check(&action).is_ok());
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn circuit_breaker_persists_trip_across_restarts() {
+        // クラッシュ再起動(=インメモリ状態が失われる)を模擬する再現テスト。
+        // 実際にこの永続化が無かったため、自己検疫→クラッシュ→systemd再起動が
+        // 繰り返され、トリップが一度も成立しないまま22000回超再起動した事例がある。
+        let marker = unique_temp_path("trip");
+        let action = ActuatorAction::QuarantineFile { path: "/tmp/does-not-matter".into() };
+
+        let breaker = CircuitBreaker::with_marker_path(0, Duration::from_secs(60), marker.clone());
+        assert!(breaker.record_and_check(&action).is_err(), "first destructive action should trip (max=0)");
+        assert!(marker.exists(), "trip marker file should have been written to disk");
+
+        // 「再起動」= 新しいCircuitBreakerインスタンス(インメモリ状態はリセット済み)。
+        // マーカーファイルが残っている限り、閾値に関わらず即座にトリップ状態のはず。
+        let restarted = CircuitBreaker::with_marker_path(1000, Duration::from_secs(60), marker.clone());
+        let err = restarted.record_and_check(&action).unwrap_err();
+        assert!(err.contains("tripped"), "unexpected error after simulated restart: {err}");
+
+        let _ = std::fs::remove_file(&marker);
     }
 }

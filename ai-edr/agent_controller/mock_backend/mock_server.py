@@ -54,6 +54,14 @@ def scenario_malware_masquerade() -> dict:
                 "pid": 1234, "ppid": 500, "name": "explorer.exe", "image_path": r"C:\Windows\explorer.exe",
                 "command_line": "", "signature_status": "TrustedMicrosoft", "signer": "Microsoft", "sha256": "c" * 64,
             },
+            {
+                # 実害の兆候ゼロの、ただの未署名バイナリ(親子関係・command_line・VTいずれも
+                # 異常なし)。「未署名というだけ」で自動quarantine_fileされないことの
+                # 回帰テスト用(P0-1: claude-code/pet誤検疫事故のミニチュア再現)。
+                "pid": 7777, "ppid": 1234, "name": "some-tool.exe",
+                "image_path": r"C:\Users\loki\node_modules\some-package\some-tool.exe",
+                "command_line": "", "signature_status": "Unsigned", "signer": None, "sha256": "d" * 64,
+            },
         ],
         "persistence": [
             {

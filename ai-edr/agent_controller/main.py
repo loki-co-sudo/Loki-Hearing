@@ -26,7 +26,7 @@ from policy import AutonomyLevel, CycleCircuitBreaker, PolicyDecision, decide
 from schemas import Snapshot
 from sensor_client import SensorClient
 from tools import TOOL_SCHEMAS, normalize_tool_call
-from triage import TriageDigest, build_digest
+from triage import GENERIC_PROCESS_REASON, TriageDigest, build_digest
 
 BASE_DIR = Path(__file__).parent
 
@@ -125,14 +125,33 @@ def _truncate(text: str, max_len: int) -> str:
 
 
 DEFAULT_MAX_PROCESSES_SHOWN = 40
-# build_digest が「決定論シグナル無し」のプロセスに付ける汎用理由。重要度ソートでは
-# 実際のシグナル(署名異常・親子矛盾・command_line・VT)より優先度を下げるために除外して数える。
-_GENERIC_PROCESS_REASON = "no deterministic signal; needs LLM review"
 
 
 def _process_finding_importance(f) -> int:
-    real_reasons = [r for r in f.reasons if r != _GENERIC_PROCESS_REASON]
+    # 重要度ソートでは、実際のシグナル(署名異常・親子矛盾・command_line・VT)より
+    # GENERIC_PROCESS_REASON(決定論シグナル無し)の優先度を下げるために除外して数える。
+    real_reasons = [r for r in f.reasons if r != GENERIC_PROCESS_REASON]
     return len(real_reasons) + (f.vt_malicious_count or 0)
+
+
+# 自動実行(AUTO_SAFE以上)を許すには「実質的な根拠」が要るアクション。
+# quarantine_file/kill_tree/suspend_processはいずれも実行中プロセス・ファイルへの
+# 直接的な介入であり、根拠がGENERIC_PROCESS_REASONだけ(=署名なし・パス未信頼という
+# だけで、異常な親子関係やcommand_line、VT検知等の実害シグナルが無い)の場合は、
+# autonomy_levelに関わらず人間承認待ちに落とす(P0-1: claude/pet等、実害の兆候が
+# 無い大きい未署名バイナリが手当たり次第誤検疫されていた根本原因への対処)。
+_REQUIRES_REAL_EVIDENCE_ACTIONS = {"quarantine_file", "kill_tree", "suspend_process"}
+
+
+def _has_only_weak_evidence(action_dict: dict, digest: TriageDigest) -> bool:
+    action_name = action_dict.get("action")
+    if action_name not in _REQUIRES_REAL_EVIDENCE_ACTIONS:
+        return False
+    if action_name == "quarantine_file":
+        path = action_dict.get("path", "")
+        return path.lower() in digest.weak_evidence_image_paths
+    pid = action_dict.get("pid")
+    return pid in digest.weak_evidence_pids
 
 
 def digest_to_user_message(snapshot: Snapshot, digest: TriageDigest, config: dict | None = None) -> str:
@@ -271,6 +290,9 @@ def run_cycle(
                 continue
 
             decision = decide(action_name, level)
+            if decision == PolicyDecision.AUTO_EXECUTE and _has_only_weak_evidence(action_dict, digest):
+                decision = PolicyDecision.REQUIRE_APPROVAL
+                reason = f"{reason} [根拠がGENERIC_PROCESS_REASONのみのため自動実行を抑止し人間承認待ちへ降格]"
             audit.policy_gate(action_dict, decision.value, reason)
 
             if decision == PolicyDecision.AUTO_EXECUTE:

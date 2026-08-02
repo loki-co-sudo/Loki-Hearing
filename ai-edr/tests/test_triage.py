@@ -177,6 +177,32 @@ class TriageExclusionTest(unittest.TestCase):
         self.assertEqual(digest.low_risk_process_count, 0)
         self.assertEqual(len(digest.suspicious_processes), 1)
 
+    def test_unsigned_only_process_is_recorded_as_weak_evidence(self):
+        # P0-1回帰テスト: 署名なし以外に何の異常シグナルも無いプロセスは、
+        # digest.suspicious_processesには載る(除外しすぎない)が、
+        # weak_evidence_*にも記録され、main.py側で自動quarantine_file等を
+        # 止める材料になる。
+        snapshot = _snapshot([
+            _proc(7777, "some-tool", "/home/loki/node_modules/some-package/some-tool", "Unsigned"),
+        ])
+        digest = build_digest(snapshot, _config())
+        self.assertEqual(len(digest.suspicious_processes), 1)
+        self.assertIn(7777, digest.weak_evidence_pids)
+        self.assertIn("/home/loki/node_modules/some-package/some-tool", digest.weak_evidence_image_paths)
+
+    def test_unsigned_process_with_real_anomaly_is_not_weak_evidence(self):
+        # 未署名 + 親子関係の異常(svchost.exeを装うがexplorer.exeが親)がある場合は、
+        # 「実質的な根拠」があるのでweak_evidenceには入らない
+        # (=autonomy_levelどおり自動実行して構わない)。
+        snapshot = _snapshot([
+            _proc(500, "explorer.exe", r"C:\Windows\explorer.exe", "TrustedMicrosoft"),
+            _proc(6666, "svchost.exe", r"C:\Users\Public\svchost.exe", "Unsigned", ppid=500),
+        ])
+        digest = build_digest(snapshot, _config())
+        finding = next(f for f in digest.suspicious_processes if f.process.pid == 6666)
+        self.assertTrue(any(r.startswith("parent process mismatch") for r in finding.reasons))
+        self.assertNotIn(6666, digest.weak_evidence_pids)
+
 
 if __name__ == "__main__":
     unittest.main()
