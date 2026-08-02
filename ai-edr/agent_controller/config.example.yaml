@@ -60,6 +60,14 @@ triage:
   # /usr/lib,/lib)にあるプロセスは、LLMに詳細を送らず low_risk として自動的に除外する
   # (トークン節約・ハルシネーション対策)。
   trust_signed_microsoft_system_binaries: true
+  # image_pathにこの文字列群のいずれかを含むプロセスは、署名の有無にかかわらず
+  # low_riskとして除外する。npmでグローバルインストールした開発ツール(claude-code等)の
+  # ネイティブバイナリは署名もdpkg管理も無いため、上のtrust_signed...では救えず
+  # 毎回LLM審査に回ってquarantine_fileされる恐れがある(実際にClaude Codeが
+  # 誤検疫され起動不能になった事例より追加)。パスの一部が一致すれば十分なので
+  # nvmのNode.jsバージョンが変わっても壊れないよう、完全パスではなく断片で指定する。
+  trusted_path_substrings:
+    - "/node_modules/@anthropic-ai/claude-code"
   # VirusTotal照会を有効化するか(APIキー未設定なら自動的に無効化される)。
   enable_virustotal_lookup: true
   # VirusTotal Public API(4 req/分)のレート制限対策として、1サイクル(1回のポーリング)

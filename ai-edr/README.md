@@ -411,6 +411,14 @@ cargo build --release
   `triage.py::_is_kernel_thread`で`trust_signed_microsoft_system_binaries`の設定に関わらず
   常にlow-risk除外している。権限不足等で実行ファイルを読み取れなかった場合は引き続き
   `CheckFailed`として疑わしい扱いのままになる(`process.rs::ExeLink`で区別)。
+- **信頼済みパスの除外**(`triage.trusted_path_substrings`)は、`image_path`にこの文字列群の
+  いずれかを含むプロセスを署名の有無にかかわらずlow-riskとして除外する
+  (`triage.py::_is_trusted_path`)。npmでグローバルインストールした開発ツールの
+  ネイティブバイナリ(例: `claude-code`)はdpkg管理下になくOS署名も無いため、
+  `trust_signed_microsoft_system_binaries`の仕組みでは救えず、毎回LLM審査に回って
+  誤って`quarantine_file`されるおそれがある(実際にClaude Codeのバイナリが誤検疫され
+  起動不能になった事故を受けて追加)。パスの断片一致で判定するため、nvmでNode.jsの
+  バージョンが変わってもパスの前半が変化するだけで除外が壊れないようにしている。
 - **ファイルハッシュ計算**は、ネットワークマウントやセキュリティ監視ツールの介入等で
   読み取りが異常に遅延・停止するケースに備え、1ファイルあたり最大5秒でタイムアウトし、
   タイムアウトした場合はハッシュ無し(`sha256: null`)として処理を続ける

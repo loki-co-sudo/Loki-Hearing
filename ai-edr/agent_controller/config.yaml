@@ -21,6 +21,8 @@ autonomy_level: auto_safe
 max_destructive_actions_per_cycle: 5
 triage:
   trust_signed_microsoft_system_binaries: true
+  trusted_path_substrings:
+  - /node_modules/@anthropic-ai/claude-code
   enable_virustotal_lookup: true
   suspicious_command_line_patterns:
   - '-enc '

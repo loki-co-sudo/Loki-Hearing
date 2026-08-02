@@ -112,6 +112,22 @@ def _is_trusted_system_binary(p: ProcessInfo) -> bool:
     return any(prefix in lower_path for prefix in _WINDOWS_SYSTEM_DIR_PREFIXES)
 
 
+def _is_trusted_path(p: ProcessInfo, substrings: list[str]) -> bool:
+    """ユーザーが明示的に許可したパス断片(config.yamlのtriage.trusted_path_substrings)に
+    image_pathが一致するプロセスをlow-riskとして除外する。
+
+    npmでグローバルインストールした開発ツール(例: claude-code)のネイティブバイナリは
+    dpkg等のパッケージ管理下になくOS署名も無いため、_is_trusted_system_binaryでは
+    救えず毎回LLM審査に回ってしまい、誤ってquarantine_fileされる恐れがある
+    (実際にClaude Codeのバイナリが誤検疫され起動不能になった事例より追加)。
+    署名の有無を問わず、パスそのものをユーザーが信頼した場合の抜け道として使う。
+    """
+    if not substrings:
+        return False
+    lower_path = p.image_path.lower()
+    return any(s.lower() in lower_path for s in substrings)
+
+
 def _check_parent_child_anomaly(p: ProcessInfo, by_pid: dict[int, ProcessInfo]) -> list[str]:
     # EXPECTED_PARENTS のキーはすべてWindowsプロセス名(*.exe)。Linuxのプロセス名
     # (/proc/[pid]/comm由来、拡張子なし)はここに一致しないため、この関数はLinuxでは
@@ -180,6 +196,7 @@ def build_digest(
 ) -> TriageDigest:
     triage_cfg = config.get("triage", {})
     trust_signed = triage_cfg.get("trust_signed_microsoft_system_binaries", True)
+    trusted_path_substrings = triage_cfg.get("trusted_path_substrings", [])
     patterns = triage_cfg.get("suspicious_command_line_patterns", [])
     vt_enabled = triage_cfg.get("enable_virustotal_lookup", True)
     vt_api_key = os.environ.get("VIRUSTOTAL_API_KEY", "") if vt_enabled else ""
@@ -199,6 +216,10 @@ def build_digest(
             continue
 
         if trust_signed and _is_trusted_system_binary(p):
+            low_risk_count += 1
+            continue
+
+        if _is_trusted_path(p, trusted_path_substrings):
             low_risk_count += 1
             continue
 

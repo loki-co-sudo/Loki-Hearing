@@ -34,10 +34,11 @@ def _snapshot(processes: list[ProcessInfo]) -> Snapshot:
     return Snapshot(snapshot_id="snap-1", taken_at="2026-07-12T00:00:00Z", processes=processes)
 
 
-def _config(patterns: list[str] | None = None) -> dict:
+def _config(patterns: list[str] | None = None, trusted_path_substrings: list[str] | None = None) -> dict:
     return {
         "triage": {
             "trust_signed_microsoft_system_binaries": True,
+            "trusted_path_substrings": trusted_path_substrings or [],
             "enable_virustotal_lookup": False,
             "suspicious_command_line_patterns": patterns or [],
         }
@@ -149,6 +150,32 @@ class TriageExclusionTest(unittest.TestCase):
         self.assertEqual(digest.low_risk_process_count, 0)
         self.assertEqual(len(digest.suspicious_processes), 1)
         self.assertIn("signature_status=CheckFailed", digest.suspicious_processes[0].reasons)
+
+    def test_trusted_path_substring_excludes_unsigned_process(self):
+        # 回帰テスト: npmでグローバルインストールしたclaude-codeのネイティブバイナリは
+        # 未署名(Unsigned)かつシステムディレクトリ外のため、trusted_path_substringsが
+        # 無いと毎回LLM審査に回り誤ってquarantine_fileされていた実際の事故に基づく。
+        snapshot = _snapshot([
+            _proc(
+                7777, "claude",
+                "/home/loki/.config/nvm/versions/node/v24.18.0/lib/node_modules/"
+                "@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-linux-x64/claude",
+                "Unsigned",
+            ),
+        ])
+        config = _config(trusted_path_substrings=["/node_modules/@anthropic-ai/claude-code"])
+        digest = build_digest(snapshot, config)
+        self.assertEqual(digest.low_risk_process_count, 1)
+        self.assertEqual(digest.suspicious_processes, [])
+
+    def test_trusted_path_substring_not_matching_leaves_process_flagged(self):
+        snapshot = _snapshot([
+            _proc(7778, "evil", "/home/loki/downloads/evil", "Unsigned"),
+        ])
+        config = _config(trusted_path_substrings=["/node_modules/@anthropic-ai/claude-code"])
+        digest = build_digest(snapshot, config)
+        self.assertEqual(digest.low_risk_process_count, 0)
+        self.assertEqual(len(digest.suspicious_processes), 1)
 
 
 if __name__ == "__main__":
