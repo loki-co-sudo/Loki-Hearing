@@ -73,12 +73,14 @@ function renderPendingCard(entry) {
 
   const approveBtn = document.createElement("button");
   approveBtn.className = "btn-approve";
-  approveBtn.textContent = "承認して実行";
+  approveBtn.textContent = "承認する(この操作を実行します)";
+  approveBtn.title = "この操作を実際に実行します(隔離・停止・削除等が今すぐ行われます)";
   approveBtn.onclick = () => resolveEntry(entry.id, "approve", approveBtn, denyBtn);
 
   const denyBtn = document.createElement("button");
   denyBtn.className = "btn-deny";
-  denyBtn.textContent = "却下";
+  denyBtn.textContent = "却下する(何もしません)";
+  denyBtn.title = "この操作を実行せず、一覧から削除します(対象のファイル・プロセスには何もしません)";
   denyBtn.onclick = () => resolveEntry(entry.id, "deny", approveBtn, denyBtn);
 
   actions.appendChild(approveBtn);

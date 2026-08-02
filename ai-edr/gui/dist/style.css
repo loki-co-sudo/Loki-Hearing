@@ -37,6 +37,9 @@ body {
   font-family: -apple-system, "Segoe UI", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
   background: var(--bg);
   color: var(--text);
+  /* 長い隔離ファイルID等、区切りの無い文字列が万一折り返せなかった場合でも、
+     ウィンドウ外へはみ出して読めなくなるより横スクロールを許さない方を優先する。 */
+  overflow-x: hidden;
 }
 
 .topbar {
@@ -258,6 +261,8 @@ button:disabled { opacity: 0.5; cursor: default; }
   font-size: 0.75rem;
   color: var(--text-muted);
   margin: 6px 0 8px 0;
+  word-break: break-all;
+  overflow-wrap: break-word;
 }
 .quarantine-card__warn {
   font-size: 0.8rem;
