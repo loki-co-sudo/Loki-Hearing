@@ -126,8 +126,13 @@ CrowdStrike Falcon、SentinelOne、Microsoft Defender for Endpoint、Carbon Blac
   Layer1は自プロセスへのsuspend/killと、AI-EDR自身のサービス登録(`ai-edr-sensor`/`ai-edr-agent`)への
   remove_persistenceを無条件で拒否し(`safety.rs`)、Layer2も自プロセスPIDを対象とするアクションを
   ポリシー判定前に拒否する(`main.py`)。`quarantine_file`はpidを持たずpathだけを対象にするため、
-  Layer1は自身の実行ファイルパス(`std::env::current_exe()`)との一致もチェックする
-  (`safety::is_self_path`)。
+  Layer1は自身の実行ファイルパス(Linux: `/proc/self/exe`とのinode(dev/ino)比較、
+  それ以外: `std::env::current_exe()`とのパス比較)との一致もチェックする(`safety::is_self_path`)。
+  Linuxでinode比較にしているのは、パス文字列比較(`std::env::current_exe()`や`canonicalize()`)は
+  プロセス起動後に実行中のバイナリファイルが別のビルドで置き換わる(=inodeが変わり、
+  `/proc/self/exe`が`<元のパス> (deleted)`を指すようになる)と一致しなくなり、実際にこの隙を
+  突いてEDR自身のバイナリへの`quarantine_file`が成功してしまう事故が起きたため
+  (開発中に`cargo build --release`でサービス稼働中のバイナリを上書きするたびに発生し得る)。
 - **多重隔離ガード**: `rename(2)`は同一ファイルシステム上ではinodeを保ったまま移動するため、
   移動前からそのファイルを実行し続けていたプロセスは`/proc/[pid]/exe`が移動先を指したまま
   動作を継続してしまい、次のポーリングで「移動先パス」が新しい不審ファイルとして再度隔離され、

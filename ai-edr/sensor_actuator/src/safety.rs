@@ -107,6 +107,28 @@ pub fn is_self_pid(pid: u32) -> bool {
 /// 挙げ、EDRが自分自身を隔離してクラッシュループする事例が発生したため追加)。
 /// current_exe()取得に失敗した場合は「保護できない」側に倒さず false を返す
 /// (誤ってfalseにすることの方が、誤って全てのquarantineを拒否するより安全)。
+#[cfg(target_os = "linux")]
+pub fn is_self_path(path: &str) -> bool {
+    // パス文字列の比較(std::env::current_exe()やcanonicalize())は、プロセス起動後に
+    // 実行中のバイナリファイルが別のビルドで置き換えられる(=inodeが変わる)と壊れる:
+    // /proc/self/exeは`<元のパス> (deleted)`という文字列を指すようになり、
+    // どんな文字列比較をしても一致しなくなる。開発中に`cargo build --release`で
+    // 実行中のバイナリを上書きするたびにこの状況が起き、実際にこの隙を突いて
+    // quarantine_fileがEDR自身のバイナリに対して成功してしまう事故が発生した。
+    // inode(dev, ino)そのものを比較すれば、パスがどう変化してもカーネルが
+    // 常に「今実際に実行しているファイル」の実体を指すため、確実に自己を検出できる
+    // (対象ファイルが既に検疫等で移動済みの場合はstatに失敗しfalseを返す=安全側)。
+    use std::os::unix::fs::MetadataExt;
+    let Ok(self_meta) = std::fs::metadata("/proc/self/exe") else {
+        return false;
+    };
+    let Ok(target_meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    self_meta.dev() == target_meta.dev() && self_meta.ino() == target_meta.ino()
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn is_self_path(path: &str) -> bool {
     let Ok(self_exe) = std::env::current_exe() else {
         return false;
@@ -468,6 +490,26 @@ mod tests {
         let action = ActuatorAction::QuarantineFile { path: self_exe };
         let err = revalidate_against_snapshot(&action, &snap).unwrap_err();
         assert!(err.contains("self-protection"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn is_self_path_detects_own_executable_by_inode() {
+        // std::env::current_exe()自体は取得のためだけに使う(取得したパス文字列を
+        // is_self_pathに渡すのはテストの都合上であり、is_self_path内部の実装は
+        // 文字列比較ではなく/proc/self/exeとのinode比較になっている)。
+        let self_exe = std::env::current_exe().unwrap();
+        assert!(is_self_path(&self_exe.to_string_lossy()));
+    }
+
+    #[test]
+    fn is_self_path_rejects_unrelated_path() {
+        assert!(!is_self_path("/usr/bin/some-other-tool"));
+    }
+
+    #[test]
+    fn is_self_path_rejects_nonexistent_path() {
+        // 検疫先ディレクトリ配下等、実体の無いパスに対してfalseを返す(=安全側)ことを確認する。
+        assert!(!is_self_path("/tmp/this-path-should-not-exist-ai-edr-test"));
     }
 
     #[test]
