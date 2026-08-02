@@ -56,6 +56,55 @@ class BuildCatalogTest(unittest.TestCase):
         self.assertIn("anthropic", provider_order)
 
 
+class CapabilityFilterTest(unittest.TestCase):
+    """P0-1回帰テスト: agentic_indexが低いモデル(実際にcohere/north-mini-code:free,
+    agentic_index=3.1で、未署名というだけの誤検知を20件中20件出した)は選択肢から除外し、
+    ベンチマーク未収載のモデル(agentic_index不明)は除外しない(=安全側ではなく網羅側に倒す)。
+    """
+
+    def _models_with_benchmarks(self):
+        return [
+            {
+                "id": "weak-provider/weak-model",
+                "name": "Weak Model",
+                "created": 1_700_000_000,
+                "context_length": 32000,
+                "benchmarks": {"artificial_analysis": {"agentic_index": 3.1}},
+            },
+            {
+                "id": "strong-provider/strong-model",
+                "name": "Strong Model",
+                "created": 1_700_000_000,
+                "context_length": 200000,
+                "benchmarks": {"artificial_analysis": {"agentic_index": 24.6}},
+            },
+            {
+                "id": "unknown-provider/unknown-model",
+                "name": "Unbenchmarked Model",
+                "created": 1_700_000_000,
+                "context_length": 128000,
+            },
+        ]
+
+    def test_low_agentic_index_is_excluded_from_choices(self):
+        catalog = build_catalog(self._models_with_benchmarks())
+        choices = list_choices(catalog)
+        ids = [c.latest_model_id for c in choices]
+        self.assertNotIn("weak-provider/weak-model", ids)
+
+    def test_high_agentic_index_is_included(self):
+        catalog = build_catalog(self._models_with_benchmarks())
+        choices = list_choices(catalog)
+        strong = next(c for c in choices if c.latest_model_id == "strong-provider/strong-model")
+        self.assertAlmostEqual(strong.agentic_index, 24.6)
+
+    def test_unbenchmarked_model_is_not_excluded(self):
+        catalog = build_catalog(self._models_with_benchmarks())
+        choices = list_choices(catalog)
+        ids = [c.latest_model_id for c in choices]
+        self.assertIn("unknown-provider/unknown-model", ids)
+
+
 class ModelCatalogResolveTest(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = REPO_ROOT / "tests" / "_tmp_catalog"

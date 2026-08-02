@@ -23,6 +23,15 @@ import httpx
 
 MODELS_ENDPOINT = "https://openrouter.ai/api/v1/models"
 
+# OpenRouterの各モデルには、Artificial Analysis社による独立ベンチマークスコアが
+# `benchmarks.artificial_analysis` として付随することがある(全モデルの一部のみ)。
+# その中の agentic_index は「複数ステップのツール呼び出しを伴うエージェント的タスク」への
+# 適性を表す指標で、このツールの用途(所見を読み解いてtool callで対応を判断する)に
+# 最も近い。値が低いモデル(無料枠の軽量モデル等)は「未署名というだけで悪性と判定する」
+# ような雑な判断をしがちで、実際にcohere/north-mini-code:free(agentic_index=3.1)で
+# 20件中20件が誤検知になる事故が起きたため、選択肢の時点で足切りする。
+MIN_AGENTIC_INDEX_FOR_SELECTION = 10.0
+
 # よく知られたプロバイダーの表示名。未知のプロバイダーはスラッグから自動生成する。
 PROVIDER_DISPLAY_NAMES = {
     "openai": "OpenAI",
@@ -65,6 +74,10 @@ class SeriesInfo:
     is_free: bool
     context_length: int | None
     variant_count: int
+    # 既定値Noneが必要: このフィールド追加より前に保存されたキャッシュファイル
+    # (model_catalog_cache.json)にはこのキーが存在しないため、デフォルト無しだと
+    # 既存キャッシュを読み込んだ瞬間にSeriesInfo(**info)がTypeErrorで落ちてしまう。
+    agentic_index: float | None = None
 
 
 def _extract_series(slug_without_variant: str) -> str:
@@ -109,6 +122,7 @@ def build_catalog(raw_models: list[dict]) -> dict[str, dict[str, dict]]:
     catalog: dict[str, dict[str, dict]] = {}
     for (provider, series), models in groups.items():
         latest = max(models, key=lambda m: m.get("created", 0))
+        agentic_index = (latest.get("benchmarks") or {}).get("artificial_analysis", {}).get("agentic_index")
         info = SeriesInfo(
             provider=provider,
             provider_display=PROVIDER_DISPLAY_NAMES.get(provider, provider.replace("-", " ").title()),
@@ -119,6 +133,7 @@ def build_catalog(raw_models: list[dict]) -> dict[str, dict[str, dict]]:
             is_free=str(latest.get("id", "")).endswith(":free"),
             context_length=latest.get("context_length"),
             variant_count=len(models),
+            agentic_index=agentic_index,
         )
         catalog.setdefault(provider, {})[series] = asdict(info)
     return catalog
@@ -129,9 +144,24 @@ def build_catalog(raw_models: list[dict]) -> dict[str, dict[str, dict]]:
 _MAJOR_PROVIDER_ORDER = ["openai", "anthropic", "google", "meta-llama", "mistralai", "deepseek", "x-ai", "qwen"]
 
 
+def _meets_capability_bar(info: dict) -> bool:
+    """agentic_indexが判明していて、かつ閾値未満のものだけを除外する
+    (=ベンチマーク未収載のモデルは「性能不足と確認できたわけではない」ため除外しない、
+    安全側ではなく網羅側に倒す判断)。この所見レビューという用途では、複数ステップの
+    tool呼び出しを伴うエージェント的タスクへの適性(agentic_index)が最も重要な指標であり、
+    実際に閾値未満のモデル(cohere/north-mini-code:free, agentic_index=3.1)を使っていたところ、
+    未署名というだけで悪性と誤判定する事故が多発した。
+    """
+    agentic_index = info.get("agentic_index")
+    if agentic_index is None:
+        return True
+    return agentic_index >= MIN_AGENTIC_INDEX_FOR_SELECTION
+
+
 def list_choices(catalog: dict[str, dict[str, dict]]) -> list[SeriesInfo]:
-    """setup_wizard向けに、プロバイダー(主要どころ優先→残りはアルファベット順)→シリーズ名で
-    ソートしたフラット一覧を返す。
+    """setup_wizard/GUI向けに、プロバイダー(主要どころ優先→残りはアルファベット順)→
+    シリーズ名でソートしたフラット一覧を返す。所見レビューに使うには非力すぎると
+    判断できるモデル(`_meets_capability_bar`)は選択肢自体から除外する。
     """
     def provider_sort_key(p: str) -> tuple[int, str]:
         display = PROVIDER_DISPLAY_NAMES.get(p, p)
@@ -145,7 +175,7 @@ def list_choices(catalog: dict[str, dict[str, dict]]) -> list[SeriesInfo]:
         # シリーズは公開日(created)が新しい順。初心者がEnter連打で選んでも
         # そのプロバイダーの中で一番新しいモデルが選ばれるようにするため。
         series_sorted = sorted(catalog[provider].values(), key=lambda info: info["created"], reverse=True)
-        out.extend(SeriesInfo(**info) for info in series_sorted)
+        out.extend(SeriesInfo(**info) for info in series_sorted if _meets_capability_bar(info))
     return out
 
 
@@ -241,7 +271,8 @@ def _cli_main() -> None:
     for info in list_choices(catalog):
         tag = "無料" if info.is_free else "有料"
         ctx = f"{info.context_length:,} tokens" if info.context_length else "context長不明"
-        print(f"[{info.provider_display}] {info.series:<20} -> {info.latest_model_display} ({info.latest_model_id}) [{tag}, {ctx}]")
+        agentic = f"agentic={info.agentic_index:.1f}" if info.agentic_index is not None else "agentic=未評価"
+        print(f"[{info.provider_display}] {info.series:<20} -> {info.latest_model_display} ({info.latest_model_id}) [{tag}, {ctx}, {agentic}]")
 
 
 if __name__ == "__main__":

@@ -140,6 +140,22 @@ main {
   color: var(--text);
   font-size: 0.9rem;
 }
+/* WebKitGTK等では<select>の「閉じている状態(選択済みの値の表示)」自体がOSネイティブの
+   ウィジェット描画になり、background/colorのCSS指定が閉状態には反映されない
+   (プルダウンを開いた時のoption一覧には反映される、というねじれた挙動になる)ことがある。
+   appearance:noneでネイティブ描画を無効化し、閉状態も含めて完全にCSSの制御下に置く
+   (実際に「選択済みの文字が白背景に白文字で読めない」不具合として発生した)。
+   矢印アイコンが無くなる代わりに、CSSで簡易的な矢印を描画する。 */
+.field select {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  padding-right: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%239aa1ad' d='M4 6l4 4 4-4z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 16px;
+}
 /* ダークモード等でネイティブのドロップダウン一覧(option)が
    selectのcolorだけ継承し背景は継承しないWebViewがあり、
    白文字に白背景で読めなくなるため、optionにも明示指定する */

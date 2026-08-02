@@ -371,7 +371,8 @@ function populateSeriesOptions(provider) {
   for (const c of choices) {
     const opt = document.createElement("option");
     opt.value = c.series;
-    opt.textContent = `${c.latest_model_display}${c.is_free ? "(無料)" : "(有料)"}`;
+    const agentic = c.agentic_index != null ? `, agentic適性${c.agentic_index.toFixed(1)}` : "";
+    opt.textContent = `${c.latest_model_display}${c.is_free ? "(無料" : "(有料"}${agentic})`;
     seriesSelect.appendChild(opt);
   }
 }

@@ -435,6 +435,20 @@ Windowsは `agent_controller\refresh_models.bat`、Linuxは `agent_controller/re
 最後に実際に使えていたモデルIDへ自動フォールバックし、動作が止まらないようにしています
 (その場合はコンソールに警告が表示されるので、`setup_wizard.py`で選び直すことを推奨)。
 
+**選択肢からの性能足切り**: OpenRouterの各モデルには、Artificial Analysis社による独立
+ベンチマークスコア(`benchmarks.artificial_analysis`、全モデルの一部のみ収載)が付随することが
+あり、その中の`agentic_index`(複数ステップのtool呼び出しを伴うエージェント的タスクへの適性)を
+このツールの用途に最も近い指標として使い、`agentic_index < 10`のモデルはセットアップウィザード/
+GUIの選択肢そのものから除外しています(`model_catalog.py::_meets_capability_bar`)。ベンチマーク
+未収載のモデル(判定材料が無いだけで性能不足と確認できたわけではない)は除外しません。
+
+これは実際の事故を踏まえた対応です: 無料枠の軽量モデル(`cohere/north-mini-code:free`、
+`agentic_index=3.1`)を使っていたところ、「署名なし」というだけの弱い根拠で20件中20件を
+誤って疑わしいと判定する状態になりました。除外の基準・閾値は`model_catalog.py`の
+`MIN_AGENTIC_INDEX_FOR_SELECTION`で調整できます。選択肢一覧(GUIの「設定」パネル、
+`setup_wizard.py`のCLI)には各シリーズの`agentic_index`の値も表示されるので、
+同じ「有料/無料」枠の中でもより適性の高いモデルを選ぶ判断材料にできます。
+
 特定のモデルIDに固定したい上級者は、`config.yaml` の `llm.pinned_model_id` に直接
 モデルIDを設定してください(設定するとprovider/seriesによる自動解決より優先されます)。
 

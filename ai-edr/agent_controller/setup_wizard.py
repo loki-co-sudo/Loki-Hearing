@@ -96,7 +96,8 @@ def _choose_model(config: dict) -> None:
     print(f"\n{chosen_provider_display} のシリーズを選んでください(カッコ内は現時点の最新モデル):")
     for i, c in enumerate(series_choices, start=1):
         tag = "無料" if c.is_free else "有料"
-        print(f"  {i}. {c.series}  -  {c.latest_model_display} [{tag}]")
+        agentic = f", agentic={c.agentic_index:.1f}" if c.agentic_index is not None else ""
+        print(f"  {i}. {c.series}  -  {c.latest_model_display} [{tag}{agentic}]")
     series_idx = _ask_number("番号を選んでください", len(series_choices), 1)
     chosen = series_choices[series_idx - 1]
 
