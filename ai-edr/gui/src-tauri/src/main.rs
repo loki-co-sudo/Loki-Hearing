@@ -171,6 +171,56 @@ async fn agent_service_status() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// `systemctl is-active`は「未登録」と「登録済みだが停止中」のどちらも"inactive"を返し
+/// 区別できない(exit codeは4と3で違うが、GUI側はいずれにせよ「動いていない」表示にしたい
+/// だけなので、登録有無は別途この専用チェックで判定する)。`list-unit-files`はユニット
+/// ファイルが存在するかどうかだけを見るため、稼働状態に関わらず正確に判定できる。
+#[tauri::command]
+async fn agent_service_installed() -> Result<bool, String> {
+    let output = tokio::process::Command::new("systemctl")
+        .args(["--user", "list-unit-files", "ai-edr-agent.service", "--no-legend"])
+        .output()
+        .await
+        .map_err(|e| format!("systemctlの実行に失敗しました: {e}"))?;
+    Ok(output.status.success() && !output.stdout.is_empty())
+}
+
+/// このバイナリ(gui/src-tauri/target/release/ai-edr-gui)から見たリポジトリのルート。
+/// install_autostart.sh/install_desktop_icon.shが同じ相対関係を前提にしているのと同様、
+/// このプロジェクトは`gui/src-tauri/target/release/`直下からの起動を前提としている
+/// (build.sh生成の.deb/.rpm/.AppImageは配布用の副産物であり、実際のインストール手順は
+/// README上ではこのパスを直接使う形のみをサポートしている)。
+fn repo_root() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    exe.ancestors()
+        .nth(5)
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "リポジトリのルートディレクトリを特定できませんでした".to_string())
+}
+
+/// systemd/install-agent-user-service.shを実行し、Layer2をユーザーサービスとして登録する。
+/// root権限は不要(スクリプト自体がsudo実行を拒否する)。venv未作成・APIキー未設定等の
+/// 前提条件が満たされていない場合はスクリプトが日本語のエラーメッセージを返すので、
+/// それをそのままGUIに表示する。
+#[tauri::command]
+async fn agent_service_install() -> Result<String, String> {
+    let repo_root = repo_root()?;
+    let script = repo_root.join("systemd").join("install-agent-user-service.sh");
+    let output = tokio::process::Command::new("bash")
+        .arg(&script)
+        .current_dir(&repo_root)
+        .output()
+        .await
+        .map_err(|e| format!("インストールスクリプトの実行に失敗しました: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        Ok(if stdout.is_empty() { "インストールが完了しました。".to_string() } else { stdout })
+    } else {
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
 /// Layer1(ai-edr-sensor.service)はrootのsystemサービスなので、Layer2(ai-edr-agent.service)と
 /// 違いGUI(loki権限)からstart/stop/restartはできない(パスワードなしsudoが無い前提)。
 /// `systemctl is-active`(状態の読み取りだけ)は特権不要なので、それだけをここで公開する。
@@ -233,6 +283,8 @@ fn main() {
             agent_service_stop,
             agent_service_restart,
             agent_service_status,
+            agent_service_installed,
+            agent_service_install,
             sensor_service_status,
             get_quarantine_list,
             restore_quarantine,

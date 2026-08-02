@@ -3,6 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- WebKitGTKはビルドを更新して再起動しても、同じURL(tauriのカスタムプロトコル経由)の
+       HTML/JS/CSSをディスクキャッシュ(WebKitCache)から再利用し、古い画面を表示し続ける
+       ことがある(開発中に実際に発生し、ビルドし直しても変更が反映されず原因調査に
+       時間を要した)。明示的にキャッシュ禁止を指示して、次回起動時から確実に
+       最新のファイルを読み込ませる。 -->
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <title>AI-EDR Console</title>
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -32,9 +40,13 @@
       <h2>Layer2(エージェント本体)の制御 <span id="service-state" class="badge badge--muted">不明</span></h2>
       <p class="hint">
         systemdのユーザーサービス(<code>ai-edr-agent.service</code>)としてstart/stop/restartする
-        (root権限は不要)。未登録の場合は <code>systemd/install-agent-user-service.sh</code> を先に実行すること。
+        (root権限は不要)。
       </p>
-      <div class="button-row">
+      <div id="service-uninstalled-notice" class="command-box" hidden>
+        <span>まだユーザーサービスとして登録されていません。</span>
+        <button id="btn-agent-install" class="btn-secondary">インストールする</button>
+      </div>
+      <div id="service-controls" class="button-row" hidden>
         <button id="btn-agent-start" class="btn-secondary">起動</button>
         <button id="btn-agent-stop" class="btn-secondary">停止</button>
         <button id="btn-agent-restart" class="btn-secondary">再起動</button>

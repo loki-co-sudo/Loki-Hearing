@@ -169,7 +169,17 @@ const SERVICE_STATE_LABELS = {
 
 async function refreshServiceStatus() {
   const badge = document.getElementById("service-state");
+  const uninstalledNotice = document.getElementById("service-uninstalled-notice");
+  const controls = document.getElementById("service-controls");
   try {
+    const installed = await invoke("agent_service_installed");
+    uninstalledNotice.hidden = installed;
+    controls.hidden = !installed;
+    if (!installed) {
+      badge.className = "badge badge--muted";
+      badge.textContent = "未インストール";
+      return;
+    }
     const state = (await invoke("agent_service_status")).trim();
     const [cls, label] = SERVICE_STATE_LABELS[state] ?? ["muted", state || "不明"];
     badge.className = `badge badge--${cls}`;
@@ -180,7 +190,7 @@ async function refreshServiceStatus() {
   }
 }
 
-async function runAgentServiceAction(cmd, button) {
+async function runAgentServiceAction(cmd) {
   const message = document.getElementById("service-message");
   const buttons = [btnAgentStart, btnAgentStop, btnAgentRestart];
   buttons.forEach((b) => (b.disabled = true));
@@ -199,9 +209,24 @@ async function runAgentServiceAction(cmd, button) {
 const btnAgentStart = document.getElementById("btn-agent-start");
 const btnAgentStop = document.getElementById("btn-agent-stop");
 const btnAgentRestart = document.getElementById("btn-agent-restart");
+const btnAgentInstall = document.getElementById("btn-agent-install");
 btnAgentStart.onclick = () => runAgentServiceAction("agent_service_start");
 btnAgentStop.onclick = () => runAgentServiceAction("agent_service_stop");
 btnAgentRestart.onclick = () => runAgentServiceAction("agent_service_restart");
+btnAgentInstall.onclick = async () => {
+  const message = document.getElementById("service-message");
+  btnAgentInstall.disabled = true;
+  message.textContent = "インストールしています…";
+  try {
+    const result = await invoke("agent_service_install");
+    message.textContent = result;
+  } catch (e) {
+    message.textContent = `インストールに失敗しました: ${e}`;
+  } finally {
+    btnAgentInstall.disabled = false;
+    await refreshServiceStatus();
+  }
+};
 
 async function refreshSensorStatus() {
   const badge = document.getElementById("sensor-state");
