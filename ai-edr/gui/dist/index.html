@@ -42,6 +42,41 @@
       <p id="service-message" class="hint"></p>
     </section>
 
+    <section class="panel" id="sensor-panel">
+      <h2>Layer1(センサー本体)の状態 <span id="sensor-state" class="badge badge--muted">不明</span></h2>
+      <p class="hint">
+        <code>ai-edr-sensor.service</code>はroot権限のsystemサービスのため、GUIから直接
+        start/stop/restartはできない(状態の読み取りのみ可能)。停止・異常時は下のコマンドを
+        ターミナルで実行すること。
+      </p>
+      <div id="sensor-restart-hint" class="command-box" hidden>
+        <code id="sensor-restart-command">sudo systemctl restart ai-edr-sensor.service</code>
+        <button id="btn-copy-sensor-restart" class="btn-secondary">コピー</button>
+      </div>
+      <p class="hint">
+        Layer1を再起動すると新しい認証トークンが発行されるが、Layer2は401を受けた際に
+        自動でトークンを再読込して再接続するため、通常はLayer2側の再起動は不要。
+      </p>
+    </section>
+
+    <section class="panel" id="breaker-panel">
+      <h2>サーキットブレーカー <span id="breaker-state" class="badge badge--muted">不明</span></h2>
+      <p class="hint">
+        短時間に破壊的操作(隔離・強制終了・永続化削除)が閾値を超えると自動的にトリップし、
+        以降のすべての破壊的操作を人間が確認するまで止める。トリップ状態はLayer1の
+        プロセス/サービス再起動をまたいで保持されるため、原因を確認したうえでここから
+        明示的に解除する必要がある。
+      </p>
+      <div id="breaker-detail" class="detail-box" hidden>
+        <div><strong>理由:</strong> <span id="breaker-reason">—</span></div>
+        <div><strong>発生時刻:</strong> <span id="breaker-tripped-at">—</span></div>
+      </div>
+      <div class="button-row">
+        <button id="btn-breaker-reset" class="btn-danger" hidden>解除する</button>
+      </div>
+      <p id="breaker-message" class="hint"></p>
+    </section>
+
     <section class="panel" id="settings-panel">
       <h2>設定</h2>
       <p class="hint">
@@ -94,6 +129,17 @@
       </p>
       <ul id="pending-list" class="card-list">
         <li class="empty-state">承認待ちのアクションはありません。</li>
+      </ul>
+    </section>
+
+    <section class="panel" id="quarantine-panel">
+      <h2>隔離ファイル一覧 <span id="quarantine-count" class="badge">0</span></h2>
+      <p class="hint">
+        検疫(quarantine_file)されたファイルの一覧。削除はされておらず、元の場所へ復元できる。
+        誤検知だった場合や、EDR自身の判断ミスで意図しないファイルが隔離された場合に使う。
+      </p>
+      <ul id="quarantine-list" class="card-list">
+        <li class="empty-state">隔離中のファイルはありません。</li>
       </ul>
     </section>
 

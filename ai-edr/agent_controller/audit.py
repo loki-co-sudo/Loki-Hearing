@@ -53,3 +53,11 @@ class AuditLog:
     def sensor_unreachable(self, detail: str) -> None:
         """Layer1(センサー)との通信失敗。サイクルはスキップされ、次の周期で再試行される。"""
         self._write("sensor_unreachable", {"detail": detail})
+
+    def quarantine_restored(self, quarantine_id: str, result: dict) -> None:
+        """GUI経由で人間が隔離済みファイルを元の場所へ復元した。"""
+        self._write("quarantine_restored", {"quarantine_id": quarantine_id, "result": result})
+
+    def circuit_breaker_reset(self, status: dict) -> None:
+        """GUI経由で人間がサーキットブレーカーのトリップ状態を解除した。"""
+        self._write("circuit_breaker_reset", {"status_after": status})

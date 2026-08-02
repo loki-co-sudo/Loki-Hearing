@@ -107,7 +107,9 @@ tests/             Windows無しで安全ゲートを検証する結合テスト
   ファイルとして永続化されるため、サービスがクラッシュ再起動してもトリップは解除されない
   (以前はインメモリ状態のみだったため、クラッシュ→再起動を繰り返すシナリオでブレーカーが
   一度も作動しないまま暴走が続く抜け道があった)。解除するには、原因を確認したうえで
-  このファイルを手動で削除する。
+  Layer1の`POST /circuit_breaker/reset`(GUIの「サーキットブレーカー」パネルの「解除する」
+  ボタンから叩ける。後述「GUI」章を参照)を呼ぶか、このファイルを直接削除する
+  (どちらもインメモリのtripped状態とマーカーファイルの両方をクリアする必要がある点は同じ)。
 - GUI向け制御API(`control_api.py`)もLayer1と同様にBearerトークン認証を要求する。loopback bind
   だけでは同一ホストの他ユーザー/他プロセスからの承認/却下を防げないため、GUIだけが知り得る
   トークンファイルを要求する多層防御になっている。
@@ -241,6 +243,31 @@ start/stop/restartできる。GUI(Tauriのバックエンド、Rust)が`systemct
 として登録しておく必要がある(下記「自動起動」章を参照)。未登録の場合はボタン操作時にエラーで
 その旨が表示される。
 
+### Layer1の状態確認・サーキットブレーカー・隔離ファイルの管理
+
+事故対応(EDR自身の誤検疫やクラッシュループ)を人間が診断・修復しやすくするための3パネル:
+
+- **Layer1(センサー本体)の状態**: `ai-edr-sensor.service`(root権限のsystemサービス)の
+  稼働状況を表示する(読み取りのみ。GUIからのstart/stop/restartは非対応、後述)。
+- **サーキットブレーカー**: トリップ状態・理由・発生時刻を表示し、「解除する」ボタンで解除できる
+  (`control_api`の`GET/POST /sensor/circuit_breaker`)。トリップ状態はLayer1のプロセス/サービス
+  再起動をまたいで保持される設計のため、原因を確認したうえでここから明示的に解除する必要がある。
+- **隔離ファイル一覧**: 検疫(quarantine_file)されたファイルの一覧と、「元の場所へ復元」ボタン
+  (`control_api`の`GET /sensor/quarantine`、`POST /sensor/quarantine/{id}/restore`)。
+  復元時、Layer1(`safety.rs`/`quarantine.rs`)側で保護パス・AI-EDR自身の実行ファイルへの
+  書き戻しを拒否するため、GUIから誤ってEDR自身を復元パスに指定しても実行はブロックされる。
+
+いずれも実データはLayer1(`ai-edr-sensor.service`)が保持しているため、Layer1が停止している間や、
+Layer1を更新したのにまだ再起動していない間はエンドポイントが404になり、GUI上は「不明」
+「取得できませんでした」と正直に表示される(取得失敗を「0件」「正常」と誤表示しないよう、
+`control_api`のHTTPステータスを必ず確認したうえでJSONを解釈している)。
+
+Layer1はrootのsystemサービスなので、GUI(loki権限)からstart/stop/restartはできない
+(パスワードなしsudoが無い前提。Layer2と同じ境界)。停止・異常時は「Layer1(センサー本体)の状態」
+パネルに表示される`sudo systemctl restart ai-edr-sensor.service`をコピーして手動実行すること。
+Layer1再起動で新しい認証トークンが発行されるが、Layer2(`sensor_client.py`)は401を受けた際に
+自動でトークンファイルを再読込して再接続するため、通常はLayer2側の再起動は不要。
+
 ### アイコン
 
 `gui/src-tauri/icons/`配下のアイコンはこのプロジェクト用に作成したオリジナルデザイン
@@ -310,6 +337,23 @@ cd ai-edr/gui
 - `~/.config/autostart/ai-edr-gui.desktop`(または`$XDG_CONFIG_HOME/autostart/`)に
   デスクトップエントリを作成し、次回のデスクトップログインからGUIが自動で開くようにする。
 - 取り消す場合: `rm ~/.config/autostart/ai-edr-gui.desktop`
+
+### デスクトップにアイコンを置く(ダブルクリックで起動)
+
+自動起動ではなく、デスクトップ上にダブルクリックで起動できるアイコンだけが欲しい場合:
+
+```bash
+cd ai-edr/gui
+./build.sh                  # 未ビルドならリリースビルドを作成(root権限不要)
+./install_desktop_icon.sh   # デスクトップにアイコンを設置(root権限不要)
+```
+
+- 設置先は`xdg-user-dir DESKTOP`で解決する(日本語ロケールでは`~/デスクトップ`等、
+  `~/Desktop`固定ではない環境がある)。
+- GNOME(Nautilus)は「信頼済み」マークの無い`.desktop`ファイルを実行可能なアプリとして
+  扱わないため、`gio`があれば`metadata::trusted true`を付与する。それ以外のデスクトップ環境
+  (XFCE/Thunar等)では通常この処理は不要だが、実行しても害はない。
+- 取り消す場合: `rm "$(xdg-user-dir DESKTOP)/ai-edr-gui.desktop"`
 
 ## 使用するAIモデルの選び方・自動更新の仕組み
 

@@ -201,6 +201,163 @@ btnAgentStart.onclick = () => runAgentServiceAction("agent_service_start");
 btnAgentStop.onclick = () => runAgentServiceAction("agent_service_stop");
 btnAgentRestart.onclick = () => runAgentServiceAction("agent_service_restart");
 
+async function refreshSensorStatus() {
+  const badge = document.getElementById("sensor-state");
+  const hint = document.getElementById("sensor-restart-hint");
+  try {
+    const state = (await invoke("sensor_service_status")).trim();
+    const [cls, label] = SERVICE_STATE_LABELS[state] ?? ["muted", state || "不明"];
+    badge.className = `badge badge--${cls}`;
+    badge.textContent = label;
+    hint.hidden = state === "active";
+  } catch (e) {
+    badge.className = "badge badge--muted";
+    badge.textContent = "不明";
+    hint.hidden = false;
+  }
+}
+
+document.getElementById("btn-copy-sensor-restart").onclick = async () => {
+  const text = document.getElementById("sensor-restart-command").textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    // クリップボードAPIが使えない環境向けのフォールバック: 手動選択を促すだけにする。
+  }
+};
+
+const BREAKER_STATE_LABELS = {
+  ok: ["ok", "正常"],
+  tripped: ["error", "トリップ中"],
+  unknown: ["muted", "不明"],
+};
+
+async function refreshBreakerStatus() {
+  const badge = document.getElementById("breaker-state");
+  const detail = document.getElementById("breaker-detail");
+  const resetBtn = document.getElementById("btn-breaker-reset");
+  try {
+    const status = await invoke("get_circuit_breaker_status");
+    const key = status.tripped ? "tripped" : "ok";
+    const [cls, label] = BREAKER_STATE_LABELS[key];
+    badge.className = `badge badge--${cls}`;
+    badge.textContent = label;
+    detail.hidden = !status.tripped;
+    resetBtn.hidden = !status.tripped;
+    if (status.tripped) {
+      document.getElementById("breaker-reason").textContent = status.reason ?? "(理由不明)";
+      document.getElementById("breaker-tripped-at").textContent = formatDateTime(status.tripped_at);
+    }
+  } catch (e) {
+    const [cls, label] = BREAKER_STATE_LABELS.unknown;
+    badge.className = `badge badge--${cls}`;
+    badge.textContent = label;
+    detail.hidden = true;
+    resetBtn.hidden = true;
+  }
+}
+
+document.getElementById("btn-breaker-reset").onclick = async () => {
+  const message = document.getElementById("breaker-message");
+  const ok = confirm(
+    "サーキットブレーカーを解除します。トリップの原因(EDRの誤判定や暴走が無かったか)を" +
+      "十分確認したうえで解除してください。よろしいですか?"
+  );
+  if (!ok) return;
+  const btn = document.getElementById("btn-breaker-reset");
+  btn.disabled = true;
+  message.textContent = "解除しています…";
+  try {
+    await invoke("reset_circuit_breaker");
+    message.textContent = "解除しました。";
+  } catch (e) {
+    message.textContent = `解除に失敗しました: ${e}`;
+  } finally {
+    btn.disabled = false;
+    await refreshBreakerStatus();
+  }
+};
+
+function renderQuarantineCard(entry) {
+  const li = document.createElement("li");
+  li.className = "quarantine-card";
+
+  const path = document.createElement("div");
+  path.className = "quarantine-card__path";
+  path.textContent = entry.original_path ?? "(不明なパス)";
+  li.appendChild(path);
+
+  const meta = document.createElement("div");
+  meta.className = "quarantine-card__meta";
+  meta.textContent = `隔離日時: ${formatDateTime(entry.quarantined_at)} / id: ${entry.id}`;
+  li.appendChild(meta);
+
+  const suspended = entry.suspended_pids_still_running;
+  if (Array.isArray(suspended) && suspended.length > 0) {
+    const warn = document.createElement("div");
+    warn.className = "quarantine-card__warn";
+    warn.textContent = `隔離時点で実行中だったプロセス(pid: ${suspended.join(", ")})を一時停止(SIGSTOP)済み`;
+    li.appendChild(warn);
+  }
+
+  const restoreBtn = document.createElement("button");
+  restoreBtn.className = "btn-restore";
+  restoreBtn.textContent = "元の場所へ復元";
+  restoreBtn.onclick = () => restoreQuarantineEntry(entry.id, entry.original_path, restoreBtn);
+  li.appendChild(restoreBtn);
+
+  return li;
+}
+
+async function restoreQuarantineEntry(id, originalPath, button) {
+  const ok = confirm(
+    `以下のファイルを元の場所へ復元します:\n${originalPath}\n\n` +
+      "誤検知だったことを十分確認したうえで実行してください。よろしいですか?"
+  );
+  if (!ok) return;
+  button.disabled = true;
+  try {
+    const result = await invoke("restore_quarantine", { quarantineId: id });
+    if (result && result.ok === false) {
+      alert(`復元に失敗しました: ${result.message}`);
+    }
+  } catch (e) {
+    alert(`復元に失敗しました: ${e}`);
+  } finally {
+    await refreshQuarantineList();
+  }
+}
+
+async function refreshQuarantineList() {
+  const list = document.getElementById("quarantine-list");
+  const countBadge = document.getElementById("quarantine-count");
+  try {
+    const items = await invoke("get_quarantine_list");
+    countBadge.textContent = items.length;
+    list.innerHTML = "";
+    if (items.length === 0) {
+      const li = document.createElement("li");
+      li.className = "empty-state";
+      li.textContent = "隔離中のファイルはありません。";
+      list.appendChild(li);
+      return;
+    }
+    for (const entry of items) {
+      list.appendChild(renderQuarantineCard(entry));
+    }
+  } catch (e) {
+    // 「0件」と「取得失敗」を混同しない。取得できていないことが分かるようにする
+    // (実際に、Layer1側がこのエンドポイントをまだ提供していない状態で「0件」と
+    // 表示されてしまい、隔離ファイルが無いと誤解する不具合があった)。
+    countBadge.textContent = "?";
+    list.innerHTML = "";
+    const li = document.createElement("li");
+    li.className = "empty-state";
+    li.textContent = `取得できませんでした: ${e}`;
+    list.appendChild(li);
+  }
+}
+
 const AUTONOMY_ORDER = ["observe", "suggest", "auto_safe", "full_auto"];
 let currentConfig = null;
 let modelChoices = [];
@@ -295,7 +452,15 @@ document.getElementById("settings-form").addEventListener("submit", async (ev) =
 });
 
 async function refreshAll() {
-  await Promise.all([refreshStatus(), refreshPending(), refreshAudit(), refreshServiceStatus()]);
+  await Promise.all([
+    refreshStatus(),
+    refreshPending(),
+    refreshAudit(),
+    refreshServiceStatus(),
+    refreshSensorStatus(),
+    refreshBreakerStatus(),
+    refreshQuarantineList(),
+  ]);
 }
 
 refreshAll();

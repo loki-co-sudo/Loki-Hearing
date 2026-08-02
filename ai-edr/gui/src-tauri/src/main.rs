@@ -54,125 +54,75 @@ fn authed_client() -> Result<(reqwest::Client, String), String> {
     Ok((reqwest::Client::new(), token))
 }
 
-#[tauri::command]
-async fn get_status() -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    client
-        .get(format!("{}/status", control_api_base_url()))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_pending() -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    client
-        .get(format!("{}/pending", control_api_base_url()))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_audit_tail(n: u32) -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    client
-        .get(format!("{}/audit/tail?n={n}", control_api_base_url()))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn approve_action(entry_id: String) -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    client
-        .post(format!("{}/pending/{entry_id}/approve", control_api_base_url()))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn deny_action(entry_id: String) -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    client
-        .post(format!("{}/pending/{entry_id}/deny", control_api_base_url()))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_config() -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    client
-        .get(format!("{}/config", control_api_base_url()))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn get_model_choices() -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    client
-        .get(format!("{}/config/model-choices", control_api_base_url()))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn update_config(body: Value) -> Result<Value, String> {
-    let (client, token) = authed_client()?;
-    let resp = client
-        .put(format!("{}/config", control_api_base_url()))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+/// control_apiへのGET/POST(JSONボディ無し)の共通処理。
+///
+/// HTTPステータスを見ずに`.json::<Value>()`だけ呼ぶと、control_apiがまだそのルートを
+/// 実装していない場合(Layer2の再起動漏れ等)にFastAPIの既定404ボディ`{"detail":"Not Found"}`が
+/// "有効なJSON"として素通りしてしまい、GUIが「異常なし」と誤表示する
+/// (実開発中に実際に踏んだ: control_apiにエンドポイントを追加したがLayer2を再起動しておらず、
+/// サーキットブレーカーパネルが「正常」、隔離一覧が「0件」と偽陽性の安全表示を出し続けた)。
+/// 2xx以外は`detail`フィールドをエラーメッセージとして扱う。
+async fn call_json(client: &reqwest::Client, token: &str, method: reqwest::Method, url: String, body: Option<&Value>) -> Result<Value, String> {
+    let mut req = client.request(method, url).bearer_auth(token);
+    if let Some(b) = body {
+        req = req.json(b);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     let value: Value = resp.json().await.map_err(|e| e.to_string())?;
     if status.is_success() {
         Ok(value)
     } else {
-        Err(value
-            .get("detail")
-            .and_then(|d| d.as_str())
-            .unwrap_or("設定の保存に失敗しました")
-            .to_string())
+        Err(value.get("detail").and_then(|d| d.as_str()).unwrap_or("リクエストに失敗しました").to_string())
     }
+}
+
+#[tauri::command]
+async fn get_status() -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::GET, format!("{}/status", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn get_pending() -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::GET, format!("{}/pending", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn get_audit_tail(n: u32) -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::GET, format!("{}/audit/tail?n={n}", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn approve_action(entry_id: String) -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::POST, format!("{}/pending/{entry_id}/approve", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn deny_action(entry_id: String) -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::POST, format!("{}/pending/{entry_id}/deny", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn get_config() -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::GET, format!("{}/config", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn get_model_choices() -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::GET, format!("{}/config/model-choices", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn update_config(body: Value) -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::PUT, format!("{}/config", control_api_base_url()), Some(&body)).await
 }
 
 /// Layer2はGUIと同じユーザー権限のsystemdユーザーサービス(ai-edr-agent.service、
@@ -221,6 +171,53 @@ async fn agent_service_status() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Layer1(ai-edr-sensor.service)はrootのsystemサービスなので、Layer2(ai-edr-agent.service)と
+/// 違いGUI(loki権限)からstart/stop/restartはできない(パスワードなしsudoが無い前提)。
+/// `systemctl is-active`(状態の読み取りだけ)は特権不要なので、それだけをここで公開する。
+/// 再起動が必要な場合は、GUI側に表示するコマンドをユーザー自身の端末で実行してもらう
+/// (`systemd/README.md`や既存のsudo運用と同じ境界。Layer1再起動後は新しいBearerトークンが
+/// 発行され直すため、Layer2側の再接続もあわせて必要になる旨をGUI側の文言で案内する)。
+#[tauri::command]
+async fn sensor_service_status() -> Result<String, String> {
+    let output = tokio::process::Command::new("systemctl")
+        .args(["is-active", "ai-edr-sensor.service"])
+        .output()
+        .await
+        .map_err(|e| format!("systemctlの実行に失敗しました: {e}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[tauri::command]
+async fn get_quarantine_list() -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::GET, format!("{}/sensor/quarantine", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn restore_quarantine(quarantine_id: String) -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(
+        &client,
+        &token,
+        reqwest::Method::POST,
+        format!("{}/sensor/quarantine/{quarantine_id}/restore", control_api_base_url()),
+        None,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_circuit_breaker_status() -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::GET, format!("{}/sensor/circuit_breaker", control_api_base_url()), None).await
+}
+
+#[tauri::command]
+async fn reset_circuit_breaker() -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(&client, &token, reqwest::Method::POST, format!("{}/sensor/circuit_breaker/reset", control_api_base_url()), None).await
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -235,7 +232,12 @@ fn main() {
             agent_service_start,
             agent_service_stop,
             agent_service_restart,
-            agent_service_status
+            agent_service_status,
+            sensor_service_status,
+            get_quarantine_list,
+            restore_quarantine,
+            get_circuit_breaker_status,
+            reset_circuit_breaker
         ])
         .run(tauri::generate_context!())
         .expect("error while running ai-edr gui");

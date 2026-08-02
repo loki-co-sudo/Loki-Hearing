@@ -241,6 +241,59 @@ class ControlApiTest(unittest.TestCase):
         resp = self.client.put("/config", json=payload, headers=self.auth_headers)
         self.assertEqual(resp.status_code, 422)
 
+    def test_get_quarantine_list_proxies_sensor(self):
+        self.sensor.list_quarantine.return_value = [
+            {"id": "20260802T000000.000Z_evil.quarantined", "original_path": "/tmp/evil"}
+        ]
+        resp = self.client.get("/sensor/quarantine", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()[0]["original_path"], "/tmp/evil")
+
+    def test_get_quarantine_list_without_token_is_unauthorized(self):
+        resp = self.client.get("/sensor/quarantine")
+        self.assertEqual(resp.status_code, 401)
+        self.sensor.list_quarantine.assert_not_called()
+
+    def test_get_quarantine_list_returns_502_when_sensor_unreachable(self):
+        self.sensor.list_quarantine.side_effect = RuntimeError("connection refused")
+        resp = self.client.get("/sensor/quarantine", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 502)
+
+    def test_restore_quarantine_calls_sensor_and_logs_audit(self):
+        self.sensor.restore_quarantine.return_value = ExecuteResult(
+            ok=True, message="restore to '/tmp/evil': ok=true", backup_path=None
+        )
+        quarantine_id = "20260802T000000.000Z_evil.quarantined"
+        resp = self.client.post(f"/sensor/quarantine/{quarantine_id}/restore", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["ok"])
+        self.sensor.restore_quarantine.assert_called_once_with(quarantine_id)
+        self.assertIn("quarantine_restored", self.audit_path.read_text(encoding="utf-8"))
+
+    def test_restore_quarantine_without_token_is_unauthorized(self):
+        resp = self.client.post("/sensor/quarantine/some-id.quarantined/restore")
+        self.assertEqual(resp.status_code, 401)
+        self.sensor.restore_quarantine.assert_not_called()
+
+    def test_get_circuit_breaker_status_proxies_sensor(self):
+        self.sensor.circuit_breaker_status.return_value = {"tripped": False, "reason": None}
+        resp = self.client.get("/sensor/circuit_breaker", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["tripped"])
+
+    def test_reset_circuit_breaker_calls_sensor_and_logs_audit(self):
+        self.sensor.reset_circuit_breaker.return_value = {"tripped": False}
+        resp = self.client.post("/sensor/circuit_breaker/reset", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["tripped"])
+        self.sensor.reset_circuit_breaker.assert_called_once()
+        self.assertIn("circuit_breaker_reset", self.audit_path.read_text(encoding="utf-8"))
+
+    def test_reset_circuit_breaker_without_token_is_unauthorized(self):
+        resp = self.client.post("/sensor/circuit_breaker/reset")
+        self.assertEqual(resp.status_code, 401)
+        self.sensor.reset_circuit_breaker.assert_not_called()
+
     def test_put_config_rejects_non_positive_polling_interval(self):
         payload = {
             "provider": "openai",

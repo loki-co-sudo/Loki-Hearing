@@ -138,6 +138,45 @@ def build_app(
         audit.pending_resolved(entry["action"], "denied", "denied via GUI")
         return ApproveDenyResponse(ok=True, message=f"denied: {entry['action'].get('action')}")
 
+    @app.get("/sensor/quarantine")
+    def get_quarantine_list() -> list[dict]:
+        """Layer1(センサー)の隔離ディレクトリの中身をそのまま中継する。"""
+        try:
+            return sensor.list_quarantine()
+        except Exception as e:  # noqa: BLE001 - Layer1がダウンしている場合等をそのままGUIに伝える
+            raise HTTPException(status_code=502, detail=f"Layer1との通信に失敗しました: {e}") from e
+
+    @app.post("/sensor/quarantine/{quarantine_id}/restore", response_model=ApproveDenyResponse)
+    def restore_quarantine(quarantine_id: str) -> ApproveDenyResponse:
+        """隔離済みファイルを元の場所へ戻す(誤検知の修復用)。パスの組み立て・保護パス/
+        自己実行ファイルへの書き戻し拒否はすべてLayer1(safety.rs/quarantine.rs)側で行う。
+        """
+        try:
+            result = sensor.restore_quarantine(quarantine_id)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Layer1との通信に失敗しました: {e}") from e
+        audit.quarantine_restored(quarantine_id, result.model_dump())
+        return ApproveDenyResponse(ok=result.ok, message=result.message)
+
+    @app.get("/sensor/circuit_breaker")
+    def get_circuit_breaker_status() -> dict:
+        try:
+            return sensor.circuit_breaker_status()
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Layer1との通信に失敗しました: {e}") from e
+
+    @app.post("/sensor/circuit_breaker/reset")
+    def reset_circuit_breaker() -> dict:
+        """人間が原因を確認したうえでの明示的な解除操作。トリップ状態はプロセス再起動を
+        またいで残る設計(safety.rs参照)なので、この操作を経由しないと解除できない。
+        """
+        try:
+            status = sensor.reset_circuit_breaker()
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Layer1との通信に失敗しました: {e}") from e
+        audit.circuit_breaker_reset(status)
+        return status
+
     @app.get("/config")
     def get_config() -> dict:
         return _read_config(config_path)

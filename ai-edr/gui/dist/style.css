@@ -202,7 +202,72 @@ button {
 
 .btn-approve { background: var(--success-bg); color: var(--success); }
 .btn-deny { background: var(--danger-bg); color: var(--danger); }
+.btn-danger { background: var(--danger); color: white; }
+.btn-restore { background: var(--success-bg); color: var(--success); }
 button:disabled { opacity: 0.5; cursor: default; }
+
+.command-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin: 0 0 12px 0;
+}
+/* [hidden]の既定display:noneはUAスタイルなので、.command-box/.detail-boxのような
+   display:flexを指定するクラスと同じ詳細度で競合し、後勝ちでhidden属性が無視される
+   ことがある。明示的に上書きして、JS側の `el.hidden = true` が確実に効くようにする。 */
+.command-box[hidden],
+.detail-box[hidden] {
+  display: none;
+}
+.command-box code {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.detail-box {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 0 0 12px 0;
+  font-size: 0.88rem;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.quarantine-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.quarantine-card__path {
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  word-break: break-all;
+}
+.quarantine-card__meta {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin: 6px 0 8px 0;
+}
+.quarantine-card__warn {
+  font-size: 0.8rem;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-radius: 6px;
+  padding: 4px 8px;
+  margin-bottom: 8px;
+  display: inline-block;
+}
 
 .audit-list {
   max-height: 360px;

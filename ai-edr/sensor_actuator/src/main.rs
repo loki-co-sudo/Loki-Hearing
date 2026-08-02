@@ -176,9 +176,47 @@ fn main() {
                 let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                 let _ = request.respond(Response::from_string(body).with_header(header));
             }
+            (Method::Get, "/quarantine/list") => {
+                let entries = actuators::quarantine::list_quarantined();
+                let body = serde_json::to_string(&entries).unwrap();
+                let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(Response::from_string(body).with_header(header));
+            }
+            (Method::Post, "/quarantine/restore") => {
+                let mut body = String::new();
+                if request.as_reader().read_to_string(&mut body).is_err() {
+                    let _ = request.respond(Response::from_string("bad request").with_status_code(400));
+                    continue;
+                }
+                let result = match serde_json::from_str::<RestoreRequest>(&body) {
+                    Ok(req) => actuators::quarantine::restore_by_id(&req.id),
+                    Err(e) => ExecuteResult { ok: false, message: format!("invalid request JSON: {e}"), backup_path: None },
+                };
+                log::info!("quarantine restore result: {:?}", result);
+                let body = serde_json::to_string(&result).unwrap();
+                let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(Response::from_string(body).with_header(header));
+            }
+            (Method::Get, "/circuit_breaker/status") => {
+                let body = serde_json::to_string(&state.breaker.status()).unwrap();
+                let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(Response::from_string(body).with_header(header));
+            }
+            (Method::Post, "/circuit_breaker/reset") => {
+                state.breaker.reset();
+                log::warn!("circuit breaker was reset via GUI/control API request");
+                let body = serde_json::to_string(&state.breaker.status()).unwrap();
+                let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(Response::from_string(body).with_header(header));
+            }
             _ => {
                 let _ = request.respond(Response::from_string("not found").with_status_code(404));
             }
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RestoreRequest {
+    id: String,
 }

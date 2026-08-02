@@ -102,6 +102,18 @@ Layer1が現在のプロセス・永続化・ネットワーク・イベント�
   `xdg_autostart:system`/`xdg_autostart:user`)を表し、cron/rc.localの`name`は
   `"ファイルパス::行内容"`形式(値の名前という概念が無いため、行内容自体を識別子に使う)。
 
+### GUI(人間の事後対応)向けのLayer1直接API
+
+`/actuators/execute`(LLM/Layer2向け)とは別に、GUIが人間の判断で使う読み取り・復旧系API。
+いずれもBearerトークン認証必須。
+
+| メソッド/パス | 用途 |
+|---|---|
+| `GET /quarantine/list` | 隔離済みファイルの一覧(メタデータJSONをそのまま返す) |
+| `POST /quarantine/restore` | `{"id": "<隔離ファイルのベース名>"}`を受け取り元の場所へ復元する。pathを直接受け取らず、サーバー側でidから隔離ディレクトリ配下のパスを解決することで、任意パスへの書き戻しを防ぐ(`quarantine.rs::restore_by_id`)。保護パス・AI-EDR自身の実行ファイルへの復元は拒否する。 |
+| `GET /circuit_breaker/status` | サーキットブレーカーの現在状態(`tripped`/`reason`/`tripped_at`) |
+| `POST /circuit_breaker/reset` | 人間の確認後にトリップ状態とマーカーファイルの両方をクリアする |
+
 ### 制御API(Layer2自身、`control_api.py`。GUI専用でLayer1とは無関係)
 
 全エンドポイントがBearerトークン認証必須(`Authorization: Bearer <control_token>`が無い/
@@ -114,6 +126,13 @@ Layer1が現在のプロセス・永続化・ネットワーク・イベント�
 | `GET /audit/tail?n=` | 監査ログ(JSONL)の末尾n件 |
 | `POST /pending/{id}/approve` | 該当アクションをLayer1へ実際に実行させ、キューから除去 |
 | `POST /pending/{id}/deny` | 実行せずキューから除去(監査ログには却下として記録) |
+| `GET /sensor/quarantine` | Layer1の`GET /quarantine/list`をそのまま中継 |
+| `POST /sensor/quarantine/{id}/restore` | Layer1の`POST /quarantine/restore`を呼び、監査ログに`quarantine_restored`を記録 |
+| `GET /sensor/circuit_breaker` | Layer1の`GET /circuit_breaker/status`をそのまま中継 |
+| `POST /sensor/circuit_breaker/reset` | Layer1の`POST /circuit_breaker/reset`を呼び、監査ログに`circuit_breaker_reset`を記録 |
+
+Layer1がこれらのルートをまだ持たない場合(デプロイ漏れ等)は、Layer1からの404を
+そのままエラーとして502で返す(「0件」「正常」のような偽の安全表示にしないため)。
 
 ## 自律レベル (policy.py)
 

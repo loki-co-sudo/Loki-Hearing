@@ -251,6 +251,31 @@ fn persist_trip(path: &std::path::Path, reason: &str) {
     let _ = std::fs::write(path, body);
 }
 
+fn parse_trip_marker(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut tripped_at = None;
+    let mut reason = None;
+    for line in content.lines() {
+        if let Some(v) = line.strip_prefix("tripped_at=") {
+            tripped_at = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("reason=") {
+            reason = Some(v.to_string());
+        }
+    }
+    (tripped_at, reason)
+}
+
+/// GUI(`GET /circuit_breaker/status`)向けのスナップショット。
+#[derive(serde::Serialize)]
+pub struct CircuitBreakerStatus {
+    pub tripped: bool,
+    pub marker_path: String,
+    pub tripped_at: Option<String>,
+    pub reason: Option<String>,
+}
+
 impl CircuitBreaker {
     pub fn new(max_destructive_actions: usize, window: Duration) -> Self {
         Self::with_marker_path(max_destructive_actions, window, trip_marker_path())
@@ -283,6 +308,30 @@ impl CircuitBreaker {
                 | ActuatorAction::QuarantineFile { .. }
                 | ActuatorAction::RemovePersistence { .. }
         )
+    }
+
+    /// GUIの「サーキットブレーカー」パネルが表示する現在状態。
+    pub fn status(&self) -> CircuitBreakerStatus {
+        let tripped = self.inner.lock().unwrap().tripped;
+        let (tripped_at, reason) =
+            if tripped { parse_trip_marker(&self.marker_path) } else { (None, None) };
+        CircuitBreakerStatus {
+            tripped,
+            marker_path: self.marker_path.to_string_lossy().to_string(),
+            tripped_at,
+            reason,
+        }
+    }
+
+    /// GUI(`POST /circuit_breaker/reset`)からの、人間による明示的な解除操作。
+    /// トリップ状態はプロセスをまたいで残る設計(上のマーカーファイルの説明を参照)なので、
+    /// マーカーファイルを削除しても「解除」にはならず、必ずこのメソッド(インメモリの
+    /// tripped/timestampsのクリアとマーカーファイル削除を両方行う)を経由すること。
+    pub fn reset(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.tripped = false;
+        state.timestamps.clear();
+        let _ = std::fs::remove_file(&self.marker_path);
     }
 
     /// 呼ぶたびに破壊的操作を1件記録し、閾値超過なら Err を返してそれ以降の実行を止める。
@@ -487,6 +536,42 @@ mod tests {
         let restarted = CircuitBreaker::with_marker_path(1000, Duration::from_secs(60), marker.clone());
         let err = restarted.record_and_check(&action).unwrap_err();
         assert!(err.contains("tripped"), "unexpected error after simulated restart: {err}");
+
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn circuit_breaker_status_reports_reason_when_tripped() {
+        let marker = unique_temp_path("status");
+        let action = ActuatorAction::QuarantineFile { path: "/tmp/does-not-matter".into() };
+        let breaker = CircuitBreaker::with_marker_path(0, Duration::from_secs(60), marker.clone());
+
+        let clean = breaker.status();
+        assert!(!clean.tripped);
+        assert!(clean.reason.is_none());
+
+        assert!(breaker.record_and_check(&action).is_err());
+        let tripped = breaker.status();
+        assert!(tripped.tripped);
+        assert!(tripped.reason.as_deref().unwrap_or("").contains("destructive actions"), "{:?}", tripped.reason);
+        assert!(tripped.tripped_at.is_some());
+
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn circuit_breaker_reset_clears_trip_and_deletes_marker() {
+        let marker = unique_temp_path("reset");
+        let action = ActuatorAction::QuarantineFile { path: "/tmp/does-not-matter".into() };
+        let breaker = CircuitBreaker::with_marker_path(0, Duration::from_secs(60), marker.clone());
+        assert!(breaker.record_and_check(&action).is_err());
+        assert!(marker.exists());
+
+        breaker.reset();
+        assert!(!marker.exists(), "reset() should delete the marker file");
+        assert!(!breaker.status().tripped);
+        // resetの直後は再度アクションを1件記録できる状態(閾値0なのですぐまたtripする)まで戻る。
+        assert!(breaker.record_and_check(&action).is_err());
 
         let _ = std::fs::remove_file(&marker);
     }
