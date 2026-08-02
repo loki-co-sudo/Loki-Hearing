@@ -109,8 +109,9 @@ Layer1が現在のプロセス・永続化・ネットワーク・イベント�
 
 | メソッド/パス | 用途 |
 |---|---|
-| `GET /quarantine/list` | 隔離済みファイルの一覧(メタデータJSONをそのまま返す) |
-| `POST /quarantine/restore` | `{"id": "<隔離ファイルのベース名>"}`を受け取り元の場所へ復元する。pathを直接受け取らず、サーバー側でidから隔離ディレクトリ配下のパスを解決することで、任意パスへの書き戻しを防ぐ(`quarantine.rs::restore_by_id`)。保護パス・AI-EDR自身の実行ファイルへの復元は拒否する。 |
+| `GET /quarantine/list` | 隔離済みファイルの一覧(メタデータJSONをそのまま返す)。メタデータだけ残り実体ファイルが無いエントリ(ネストした隔離チェーンの中間段階の残骸)は自動的に除外する。 |
+| `POST /quarantine/restore` | `{"id": "<隔離ファイルのベース名>"}`を受け取り元の場所へ復元する。pathを直接受け取らず、サーバー側でidから隔離ディレクトリ配下のパスを解決することで、任意パスへの書き戻しを防ぐ(`quarantine.rs::restore_by_id`)。保護パス・AI-EDR自身の実行ファイルへの復元、復元先に既にファイルがある場合の上書きは拒否する。 |
+| `POST /quarantine/dismiss` | `{"id": "..."}`を受け取り、メタデータ(`*.meta.json`)だけを削除して一覧から除外する(`quarantine.rs::dismiss_by_id`)。隔離済みファイルの実体は削除しない。「復元する必要は無いが一覧に残り続けるのは困る」というケース向け。 |
 | `GET /circuit_breaker/status` | サーキットブレーカーの現在状態(`tripped`/`reason`/`tripped_at`) |
 | `POST /circuit_breaker/reset` | 人間の確認後にトリップ状態とマーカーファイルの両方をクリアする |
 
@@ -128,6 +129,7 @@ Layer1が現在のプロセス・永続化・ネットワーク・イベント�
 | `POST /pending/{id}/deny` | 実行せずキューから除去(監査ログには却下として記録) |
 | `GET /sensor/quarantine` | Layer1の`GET /quarantine/list`をそのまま中継 |
 | `POST /sensor/quarantine/{id}/restore` | Layer1の`POST /quarantine/restore`を呼び、監査ログに`quarantine_restored`を記録 |
+| `POST /sensor/quarantine/{id}/dismiss` | Layer1の`POST /quarantine/dismiss`を呼び、監査ログに`quarantine_dismissed`を記録 |
 | `GET /sensor/circuit_breaker` | Layer1の`GET /circuit_breaker/status`をそのまま中継 |
 | `POST /sensor/circuit_breaker/reset` | Layer1の`POST /circuit_breaker/reset`を呼び、監査ログに`circuit_breaker_reset`を記録 |
 

@@ -158,6 +158,19 @@ def build_app(
         audit.quarantine_restored(quarantine_id, result.model_dump())
         return ApproveDenyResponse(ok=result.ok, message=result.message)
 
+    @app.post("/sensor/quarantine/{quarantine_id}/dismiss", response_model=ApproveDenyResponse)
+    def dismiss_quarantine(quarantine_id: str) -> ApproveDenyResponse:
+        """「復元しない」の選択。隔離済みファイルの実体は隔離ディレクトリに残したまま、
+        確認待ち一覧からだけ消す(誤検知ではなく本物の脅威だった場合等、復元する必要が
+        無いと判断したエントリが一覧に溜まり続けるのを防ぐ)。
+        """
+        try:
+            result = sensor.dismiss_quarantine(quarantine_id)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Layer1との通信に失敗しました: {e}") from e
+        audit.quarantine_dismissed(quarantine_id, result.model_dump())
+        return ApproveDenyResponse(ok=result.ok, message=result.message)
+
     @app.get("/sensor/circuit_breaker")
     def get_circuit_breaker_status() -> dict:
         try:

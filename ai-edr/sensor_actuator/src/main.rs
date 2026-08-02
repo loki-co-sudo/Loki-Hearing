@@ -197,6 +197,21 @@ fn main() {
                 let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                 let _ = request.respond(Response::from_string(body).with_header(header));
             }
+            (Method::Post, "/quarantine/dismiss") => {
+                let mut body = String::new();
+                if request.as_reader().read_to_string(&mut body).is_err() {
+                    let _ = request.respond(Response::from_string("bad request").with_status_code(400));
+                    continue;
+                }
+                let result = match serde_json::from_str::<RestoreRequest>(&body) {
+                    Ok(req) => actuators::quarantine::dismiss_by_id(&req.id),
+                    Err(e) => ExecuteResult { ok: false, message: format!("invalid request JSON: {e}"), backup_path: None },
+                };
+                log::info!("quarantine dismiss result: {:?}", result);
+                let body = serde_json::to_string(&result).unwrap();
+                let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = request.respond(Response::from_string(body).with_header(header));
+            }
             (Method::Get, "/circuit_breaker/status") => {
                 let body = serde_json::to_string(&state.breaker.status()).unwrap();
                 let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();

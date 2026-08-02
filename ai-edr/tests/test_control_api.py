@@ -275,6 +275,22 @@ class ControlApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 401)
         self.sensor.restore_quarantine.assert_not_called()
 
+    def test_dismiss_quarantine_calls_sensor_and_logs_audit(self):
+        self.sensor.dismiss_quarantine.return_value = ExecuteResult(
+            ok=True, message="dismissed 'evil.quarantined'", backup_path=None
+        )
+        quarantine_id = "20260802T000000.000Z_evil.quarantined"
+        resp = self.client.post(f"/sensor/quarantine/{quarantine_id}/dismiss", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["ok"])
+        self.sensor.dismiss_quarantine.assert_called_once_with(quarantine_id)
+        self.assertIn("quarantine_dismissed", self.audit_path.read_text(encoding="utf-8"))
+
+    def test_dismiss_quarantine_without_token_is_unauthorized(self):
+        resp = self.client.post("/sensor/quarantine/some-id.quarantined/dismiss")
+        self.assertEqual(resp.status_code, 401)
+        self.sensor.dismiss_quarantine.assert_not_called()
+
     def test_get_circuit_breaker_status_proxies_sensor(self):
         self.sensor.circuit_breaker_status.return_value = {"tripped": False, "reason": None}
         resp = self.client.get("/sensor/circuit_breaker", headers=self.auth_headers)

@@ -90,6 +90,12 @@ class SensorClient:
         resp.raise_for_status()
         return ExecuteResult.model_validate(resp.json())
 
+    def dismiss_quarantine(self, quarantine_id: str) -> ExecuteResult:
+        """復元せずに一覧から消す。隔離済みファイルの実体はそのまま残す(削除しない)。"""
+        resp = self._request("POST", "/quarantine/dismiss", json={"id": quarantine_id})
+        resp.raise_for_status()
+        return ExecuteResult.model_validate(resp.json())
+
     def circuit_breaker_status(self) -> dict:
         resp = self._request("GET", "/circuit_breaker/status")
         resp.raise_for_status()

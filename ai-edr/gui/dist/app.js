@@ -327,30 +327,74 @@ function renderQuarantineCard(entry) {
     li.appendChild(warn);
   }
 
+  const actions = document.createElement("div");
+  actions.className = "button-row";
+
   const restoreBtn = document.createElement("button");
   restoreBtn.className = "btn-restore";
   restoreBtn.textContent = "元の場所へ復元";
-  restoreBtn.onclick = () => restoreQuarantineEntry(entry.id, entry.original_path, restoreBtn);
-  li.appendChild(restoreBtn);
+  restoreBtn.onclick = () => restoreQuarantineEntry(entry.id, entry.original_path, restoreBtn, dismissBtn);
+  actions.appendChild(restoreBtn);
+
+  const dismissBtn = document.createElement("button");
+  dismissBtn.className = "btn-dismiss";
+  dismissBtn.textContent = "復元しない(一覧から消す)";
+  dismissBtn.title = "隔離されたファイル自体は削除せずそのまま残し、この一覧から消すだけ";
+  dismissBtn.onclick = () => dismissQuarantineEntry(entry.id, entry.original_path, restoreBtn, dismissBtn);
+  actions.appendChild(dismissBtn);
+
+  li.appendChild(actions);
+
+  const result = document.createElement("div");
+  result.className = "quarantine-card__result hint";
+  li.appendChild(result);
 
   return li;
 }
 
-async function restoreQuarantineEntry(id, originalPath, button) {
+async function restoreQuarantineEntry(id, originalPath, restoreBtn, dismissBtn) {
   const ok = confirm(
     `以下のファイルを元の場所へ復元します:\n${originalPath}\n\n` +
       "誤検知だったことを十分確認したうえで実行してください。よろしいですか?"
   );
   if (!ok) return;
-  button.disabled = true;
+  restoreBtn.disabled = true;
+  dismissBtn.disabled = true;
+  const resultEl = restoreBtn.closest("li").querySelector(".quarantine-card__result");
   try {
     const result = await invoke("restore_quarantine", { quarantineId: id });
     if (result && result.ok === false) {
-      alert(`復元に失敗しました: ${result.message}`);
+      resultEl.textContent = `復元できませんでした: ${result.message}`;
     }
   } catch (e) {
-    alert(`復元に失敗しました: ${e}`);
+    resultEl.textContent = `復元できませんでした: ${e}`;
   } finally {
+    restoreBtn.disabled = false;
+    dismissBtn.disabled = false;
+    await refreshQuarantineList();
+  }
+}
+
+async function dismissQuarantineEntry(id, originalPath, restoreBtn, dismissBtn) {
+  const ok = confirm(
+    `以下のファイルを「復元しない」として一覧から消します:\n${originalPath}\n\n` +
+      "隔離されたファイル自体は削除されず、隔離ディレクトリにそのまま残ります" +
+      "(この一覧に出てこなくなるだけです)。よろしいですか?"
+  );
+  if (!ok) return;
+  restoreBtn.disabled = true;
+  dismissBtn.disabled = true;
+  const resultEl = dismissBtn.closest("li").querySelector(".quarantine-card__result");
+  try {
+    const result = await invoke("dismiss_quarantine", { quarantineId: id });
+    if (result && result.ok === false) {
+      resultEl.textContent = `一覧から消せませんでした: ${result.message}`;
+    }
+  } catch (e) {
+    resultEl.textContent = `一覧から消せませんでした: ${e}`;
+  } finally {
+    restoreBtn.disabled = false;
+    dismissBtn.disabled = false;
     await refreshQuarantineList();
   }
 }

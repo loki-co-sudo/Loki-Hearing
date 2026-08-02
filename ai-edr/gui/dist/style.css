@@ -223,6 +223,7 @@ button {
 .btn-deny { background: var(--danger-bg); color: var(--danger); }
 .btn-danger { background: var(--danger); color: white; }
 .btn-restore { background: var(--success-bg); color: var(--success); }
+.btn-dismiss { background: var(--bg); color: var(--text-muted); border: 1px solid var(--border); }
 button:disabled { opacity: 0.5; cursor: default; }
 
 .command-box {
@@ -288,6 +289,12 @@ button:disabled { opacity: 0.5; cursor: default; }
   padding: 4px 8px;
   margin-bottom: 8px;
   display: inline-block;
+}
+.quarantine-card__result {
+  margin: 6px 0 0 0;
+}
+.quarantine-card__result:empty {
+  display: none;
 }
 
 .audit-list {

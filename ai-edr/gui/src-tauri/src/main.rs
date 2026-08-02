@@ -257,6 +257,19 @@ async fn restore_quarantine(quarantine_id: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn dismiss_quarantine(quarantine_id: String) -> Result<Value, String> {
+    let (client, token) = authed_client()?;
+    call_json(
+        &client,
+        &token,
+        reqwest::Method::POST,
+        format!("{}/sensor/quarantine/{quarantine_id}/dismiss", control_api_base_url()),
+        None,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn get_circuit_breaker_status() -> Result<Value, String> {
     let (client, token) = authed_client()?;
     call_json(&client, &token, reqwest::Method::GET, format!("{}/sensor/circuit_breaker", control_api_base_url()), None).await
@@ -288,6 +301,7 @@ fn main() {
             sensor_service_status,
             get_quarantine_list,
             restore_quarantine,
+            dismiss_quarantine,
             get_circuit_breaker_status,
             reset_circuit_breaker
         ])

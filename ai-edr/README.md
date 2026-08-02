@@ -325,10 +325,18 @@ GUIから直接実行する(こちらもroot権限不要。venv未作成やAPI�
 - **サーキットブレーカー**: トリップ状態・理由・発生時刻を表示し、「解除する」ボタンで解除できる
   (`control_api`の`GET/POST /sensor/circuit_breaker`)。トリップ状態はLayer1のプロセス/サービス
   再起動をまたいで保持される設計のため、原因を確認したうえでここから明示的に解除する必要がある。
-- **隔離ファイル一覧**: 検疫(quarantine_file)されたファイルの一覧と、「元の場所へ復元」ボタン
-  (`control_api`の`GET /sensor/quarantine`、`POST /sensor/quarantine/{id}/restore`)。
+- **隔離ファイル一覧**: 検疫(quarantine_file)されたファイルの一覧と、「元の場所へ復元」
+  「復元しない(一覧から消す)」の2つのボタン(`control_api`の`GET /sensor/quarantine`、
+  `POST /sensor/quarantine/{id}/restore`・`POST /sensor/quarantine/{id}/dismiss`)。
   復元時、Layer1(`safety.rs`/`quarantine.rs`)側で保護パス・AI-EDR自身の実行ファイルへの
-  書き戻しを拒否するため、GUIから誤ってEDR自身を復元パスに指定しても実行はブロックされる。
+  書き戻しや、復元先に既にファイルがある場合の上書きを拒否するため、GUIから誤った操作をしても
+  実行はブロックされる。「復元しない」は誤検知ではなく本物の脅威だった場合等、復元する必要が
+  無いエントリを一覧から消すためのボタンで、隔離済みファイルの実体は削除せず隔離ディレクトリに
+  残したまま、確認待ち一覧(`GET /quarantine/list`)からだけ除外する
+  (`quarantine.rs::dismiss_by_id`。メタデータ`*.meta.json`だけを削除する)。
+  一覧はメタデータが残っているだけで実体ファイルが既に無いエントリ(旧バージョンの
+  多重隔離ループバグで発生した、ネストした隔離チェーンの中間段階等)を自動的に除外するため、
+  復元ボタンを押しても常に"not found"になる原因不明の失敗は起きない。
 
 いずれも実データはLayer1(`ai-edr-sensor.service`)が保持しているため、Layer1が停止している間や、
 Layer1を更新したのにまだ再起動していない間はエンドポイントが404になり、GUI上は「不明」

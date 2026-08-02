@@ -58,6 +58,10 @@ class AuditLog:
         """GUI経由で人間が隔離済みファイルを元の場所へ復元した。"""
         self._write("quarantine_restored", {"quarantine_id": quarantine_id, "result": result})
 
+    def quarantine_dismissed(self, quarantine_id: str, result: dict) -> None:
+        """GUI経由で人間が「復元しない」を選び、一覧から消した(実体は隔離ディレクトリに残る)。"""
+        self._write("quarantine_dismissed", {"quarantine_id": quarantine_id, "result": result})
+
     def circuit_breaker_reset(self, status: dict) -> None:
         """GUI経由で人間がサーキットブレーカーのトリップ状態を解除した。"""
         self._write("circuit_breaker_reset", {"status_after": status})

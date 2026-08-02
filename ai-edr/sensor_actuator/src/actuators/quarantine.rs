@@ -259,6 +259,14 @@ fn restore(quarantined_path: &str, original_path: &str, original_mode: Option<u3
 
 /// GUIの「隔離ファイル一覧」に出す1件分。メタデータJSONをそのまま読めるものだけを対象にする
 /// (パース失敗したファイルは静かにスキップする。壊れたメタデータで一覧表示自体を落とさないため)。
+///
+/// メタデータ(`*.meta.json`)は残っているが、対応する`*.quarantined`実体ファイルが
+/// 存在しないエントリは一覧から除外する。これは「多重隔離ループ」バグ修正前に発生した
+/// ネストした隔離チェーン(`foo.quarantined.quarantined.quarantined...`)の中間段階で
+/// 起きる: 各段階は`rename(2)`で実体ファイルを次の段階へ丸ごと移動するため、中間段階の
+/// メタデータだけが残り実体が伴わない「幽霊エントリ」になる。これを除外せずにGUIへ出すと、
+/// 復元ボタンを押しても常に"not found"で失敗し、原因が分からず混乱する
+/// (実際にこの状態のエントリで復元に失敗するという報告を受けた)。
 pub fn list_quarantined() -> Vec<serde_json::Value> {
     let root = quarantine_root();
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -277,6 +285,9 @@ pub fn list_quarantined() -> Vec<serde_json::Value> {
         let Ok(raw) = std::fs::read_to_string(&path) else { continue };
         let Ok(mut meta): Result<serde_json::Value, _> = serde_json::from_str(&raw) else { continue };
         let id = file_name.trim_end_matches(".meta.json").to_string() + ".quarantined";
+        if !root.join(&id).exists() {
+            continue;
+        }
         if let Some(obj) = meta.as_object_mut() {
             obj.insert("id".into(), serde_json::Value::String(id));
         }
@@ -290,6 +301,50 @@ pub fn list_quarantined() -> Vec<serde_json::Value> {
     out
 }
 
+/// `id`(隔離ファイルのベース名)を検証し、隔離ディレクトリ配下の
+/// (quarantined_path, meta_path) へ解決する。restore_by_id/dismiss_by_idの共通処理。
+fn resolve_quarantine_paths(id: &str) -> Result<(PathBuf, PathBuf), ExecuteResult> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err(ExecuteResult { ok: false, message: "invalid quarantine id".into(), backup_path: None });
+    }
+    let Some(stem) = id.strip_suffix(".quarantined") else {
+        return Err(ExecuteResult {
+            ok: false,
+            message: "invalid quarantine id (must end with '.quarantined')".into(),
+            backup_path: None,
+        });
+    };
+    let root = quarantine_root();
+    Ok((root.join(id), root.join(format!("{stem}.meta.json"))))
+}
+
+/// GUIから「この隔離は復元しない(=一覧から消す)」を選んだ場合の入口。
+/// 実体ファイル(`*.quarantined`、chmod 0で無害化済み)はそのまま隔離ディレクトリに残し、
+/// 削除するのはメタデータ(`*.meta.json`)だけにする。`list_quarantined()`は
+/// メタデータを起点に一覧を作るため、メタデータを消せば一覧(=人間の確認待ちリスト)から
+/// 消える。「隔離=削除ではなく退避」という既定方針(README参照)を復元しない場合にも
+/// 一貫させるための設計で、実体を物理削除しないため、万一の判断ミスでも隔離ディレクトリを
+/// 直接見れば復旧できる。
+pub fn dismiss_by_id(id: &str) -> ExecuteResult {
+    let (quarantined_path, meta_path) = match resolve_quarantine_paths(id) {
+        Ok(paths) => paths,
+        Err(e) => return e,
+    };
+    if !quarantined_path.exists() && !meta_path.exists() {
+        return ExecuteResult { ok: false, message: format!("quarantined file '{id}' not found"), backup_path: None };
+    }
+    match std::fs::remove_file(&meta_path) {
+        Ok(()) => ExecuteResult {
+            ok: true,
+            message: format!(
+                "dismissed '{id}' (the quarantined file itself was left in place; only removed from the review list)"
+            ),
+            backup_path: None,
+        },
+        Err(e) => ExecuteResult { ok: false, message: format!("failed to dismiss '{id}': {e}"), backup_path: None },
+    }
+}
+
 /// GUIから「このIDの隔離を復元する」を実行する唯一の入口。
 ///
 /// 呼び出し元(HTTP経由でLLM/GUI由来の文字列を受け取る)には隔離先ディレクトリ配下の
@@ -300,22 +355,13 @@ pub fn list_quarantined() -> Vec<serde_json::Value> {
 /// 本質的に強い。パスをそのまま引数に取ると safety.rs の再照合を素通りする経路になって
 /// しまうため、ここで同等の検証(保護パス・自己実行ファイルへの書き戻し拒否)を行う。
 pub fn restore_by_id(id: &str) -> ExecuteResult {
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
-        return ExecuteResult { ok: false, message: "invalid quarantine id".into(), backup_path: None };
-    }
-    let Some(stem) = id.strip_suffix(".quarantined") else {
-        return ExecuteResult {
-            ok: false,
-            message: "invalid quarantine id (must end with '.quarantined')".into(),
-            backup_path: None,
-        };
+    let (quarantined_path, meta_path) = match resolve_quarantine_paths(id) {
+        Ok(paths) => paths,
+        Err(e) => return e,
     };
-    let root = quarantine_root();
-    let quarantined_path = root.join(id);
     if !quarantined_path.exists() {
         return ExecuteResult { ok: false, message: format!("quarantined file '{id}' not found"), backup_path: None };
     }
-    let meta_path = root.join(format!("{stem}.meta.json"));
     let Ok(meta_raw) = std::fs::read_to_string(&meta_path) else {
         return ExecuteResult { ok: false, message: "metadata file not found".into(), backup_path: None };
     };
@@ -398,6 +444,29 @@ mod tests {
     #[test]
     fn restore_by_id_of_nonexistent_entry_is_rejected() {
         let result = restore_by_id("20260101T000000.000Z_does-not-exist.quarantined");
+        assert!(!result.ok);
+        assert!(result.message.contains("not found"), "unexpected message: {}", result.message);
+    }
+
+    #[test]
+    fn dismiss_by_id_rejects_path_traversal() {
+        for bad_id in ["../etc/passwd.quarantined", "foo/bar.quarantined", "foo\\bar.quarantined"] {
+            let result = dismiss_by_id(bad_id);
+            assert!(!result.ok, "expected rejection for {bad_id}, got: {result:?}");
+            assert!(result.message.contains("invalid"), "unexpected message for {bad_id}: {}", result.message);
+        }
+    }
+
+    #[test]
+    fn dismiss_by_id_rejects_wrong_suffix() {
+        let result = dismiss_by_id("not-a-quarantine-file.txt");
+        assert!(!result.ok);
+        assert!(result.message.contains("must end with"), "unexpected message: {}", result.message);
+    }
+
+    #[test]
+    fn dismiss_by_id_of_nonexistent_entry_is_rejected() {
+        let result = dismiss_by_id("20260101T000000.000Z_does-not-exist.quarantined");
         assert!(!result.ok);
         assert!(result.message.contains("not found"), "unexpected message: {}", result.message);
     }
