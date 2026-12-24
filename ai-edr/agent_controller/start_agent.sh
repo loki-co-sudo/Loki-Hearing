@@ -14,6 +14,9 @@ if [ ! -f "config.yaml" ]; then
     exit 1
 fi
 
+# OSの更新でPythonのバージョンが変わっていた場合は、仮想環境を作り直す。
+./ensure_venv.sh
+
 # shellcheck disable=SC1091
 source .venv/bin/activate
 

@@ -13,16 +13,9 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-if [ ! -d ".venv" ]; then
-    echo "Python仮想環境を作成しています..."
-    python3 -m venv .venv
-fi
-
-echo "必要なライブラリをインストールしています(初回は数分かかることがあります)..."
+./ensure_venv.sh
 # shellcheck disable=SC1091
 source .venv/bin/activate
-python -m pip install --quiet --upgrade pip
-python -m pip install --quiet -r requirements.txt
 
 if [ ! -f ".env" ]; then
     cp ".env.example" ".env"

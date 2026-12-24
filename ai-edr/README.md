@@ -403,6 +403,16 @@ cd ai-edr
 - 状態確認: `systemctl --user status ai-edr-agent`
 - ログ確認: `journalctl --user -u ai-edr-agent -f`
 - 取り消す場合: `./systemd/uninstall-agent-user-service.sh`(root権限不要)
+- 起動に失敗し続ける場合、再試行の間隔は5秒から最長5分まで段階的に延びる(systemd 254以降)。
+- **ログに`ModuleNotFoundError`が出て起動しない場合**: OSの更新でPythonのバージョンが変わり、
+  仮想環境(`.venv`)のライブラリを読めなくなっている。以下で作り直す(設定とAPIキーはそのまま残る)。
+  `setup.sh`と`start_agent.sh`も、読めない場合は自動で作り直す。
+
+  ```bash
+  systemctl --user stop ai-edr-agent
+  ./agent_controller/ensure_venv.sh
+  systemctl --user start ai-edr-agent
+  ```
 - PC起動直後(デスクトップにログインする前)からLayer2を自動起動させたい場合は、
   スクリプト実行後の案内に従って`sudo loginctl enable-linger <ユーザー名>`を一度だけ実行する
   (この1行のみroot権限が必要。実行しないと、デスクトップに一度ログインするまでLayer2は起動しない)。

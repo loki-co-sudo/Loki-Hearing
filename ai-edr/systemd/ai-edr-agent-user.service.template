@@ -10,6 +10,9 @@ WorkingDirectory=__REPO_DIR__/agent_controller
 ExecStart=__REPO_DIR__/agent_controller/.venv/bin/python main.py
 Restart=on-failure
 RestartSec=5
+# 起動に失敗し続ける場合は、再試行の間隔を5秒から最長5分まで段階的に延ばす。
+RestartSteps=8
+RestartMaxDelaySec=300
 
 [Install]
 WantedBy=default.target
