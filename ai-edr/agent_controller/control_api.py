@@ -84,6 +84,23 @@ def _write_config(config_path: Path, data: dict) -> None:
     config_path.write_text(CONFIG_HEADER + "\n" + body, encoding="utf-8")
 
 
+def _tail_lines(path: Path, n: int, block: int = 65536) -> list[str]:
+    """末尾のn行を返す。
+
+    GUIが数秒ごとに取得するため、増え続ける監査ログ全体を毎回読まずに、末尾から必要な分だけ読む。
+    """
+    if n <= 0:
+        return []
+    with path.open("rb") as f:
+        position = f.seek(0, 2)
+        data = b""
+        while position > 0 and data.count(b"\n") <= n:
+            step = min(block, position)
+            position = f.seek(position - step)
+            data = f.read(step) + data
+    return [line.decode("utf-8", errors="replace") for line in data.split(b"\n") if line][-n:]
+
+
 def build_app(
     sensor: SensorClient,
     audit: AuditLog,
@@ -114,7 +131,7 @@ def build_app(
         if not path.exists():
             return []
         records = []
-        for line in path.read_text(encoding="utf-8").splitlines()[-n:]:
+        for line in _tail_lines(path, n):
             try:
                 records.append(json.loads(line))
             except json.JSONDecodeError:

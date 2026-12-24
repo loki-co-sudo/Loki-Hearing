@@ -6,6 +6,7 @@ sensor_actuator(Rust)やLLMには依存せず、PendingQueueとFastAPIアプリ�
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -18,7 +19,7 @@ sys.path.insert(0, str(REPO_ROOT / "agent_controller"))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from audit import AuditLog  # noqa: E402
-from control_api import SharedStatus, build_app  # noqa: E402
+from control_api import SharedStatus, _tail_lines, build_app  # noqa: E402
 from pending_queue import PendingQueue  # noqa: E402
 from schemas import ExecuteResult  # noqa: E402
 
@@ -331,6 +332,30 @@ class ControlApiTest(unittest.TestCase):
         }
         resp = self.client.put("/config", json=payload, headers=self.auth_headers)
         self.assertEqual(resp.status_code, 400)
+
+
+class TailLinesTest(unittest.TestCase):
+    """小さいブロックで読み、行や日本語の途中でブロックが切れても結果が変わらないことを確かめる。"""
+
+    def _check(self, text: str, n: int) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audit.jsonl"
+            path.write_text(text, encoding="utf-8")
+            for block in (1, 5, 64, 65536):
+                with self.subTest(n=n, block=block):
+                    self.assertEqual(_tail_lines(path, n, block), text.splitlines()[-n:])
+
+    def test_matches_reading_the_whole_file(self):
+        lines = "".join(f"{i}行目の記録\n" for i in range(30))
+        for n in (1, 7, 30, 100):
+            self._check(lines, n)
+
+    def test_empty_file_and_missing_final_newline(self):
+        self._check("", 5)
+        self._check("a\nb\nc", 2)
+
+    def test_zero_lines(self):
+        self.assertEqual(_tail_lines(Path(__file__), 0), [])
 
 
 if __name__ == "__main__":
