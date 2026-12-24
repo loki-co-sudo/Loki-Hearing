@@ -9,6 +9,8 @@ sensor:
   request_timeout_seconds: 15
 
 llm:
+  # 判定役。openrouter(既定)=外部のAIサービス、huginn=同じPCで動くHuginn(下のhuginn節)。
+  backend: "openrouter"
   base_url: "https://openrouter.ai/api/v1"
 
   # モデルは生のモデルID(例: "anthropic/claude-opus-4-1")ではなく
@@ -39,6 +41,19 @@ llm:
   max_tool_iterations: 8
   # LLM出力のJSONスキーマ検証に失敗した場合の再試行回数。超えたら安全側(無操作)にフォールバック。
   max_output_retries: 2
+
+# llm.backend が huginn のときだけ使う。Huginn(別プロジェクト)とOllamaが必要。
+# プロセスの情報を外部のAIサービスへ送らない。対応は autonomy_level に関わらず常に人間の承認待ちになる
+# (observe のときは記録だけ)。llm.provider / series / pinned_model_id は使わない。
+huginn:
+  project_dir: "~/projects/huginn"
+  timeout_seconds: 600
+  # 1回に渡す件数(最大8)。CPU推論では4件で約1〜2分かかる。
+  batch_size: 4
+  # 1時間に判定する回数の上限。具体的な兆候がある項目は5倍まで許す。
+  max_batches_per_hour: 6
+  # 同じ項目の判定を再利用する日数。
+  review_ttl_days: 30
 
 model_catalog:
   # OpenRouterのモデル一覧を再取得する間隔(時間)。これにより「最新モデル」の判定が

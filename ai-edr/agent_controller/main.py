@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import httpx
 import yaml
@@ -19,6 +20,7 @@ from pydantic import ValidationError
 from audit import AuditLog
 from control_api import SharedStatus, build_app
 from control_token import generate_and_write_token
+from huginn_backend import HuginnJudge, HuginnReviewer, ReviewStore
 from llm_client import OpenRouterClient
 from model_catalog import ModelCatalog
 from pending_queue import PendingQueue
@@ -323,6 +325,13 @@ def run_cycle(
     return snapshot.snapshot_id
 
 
+def _is_sensor_error(error: httpx.HTTPError, sensor_base_url: str) -> bool:
+    try:
+        return str(error.request.url).startswith(sensor_base_url.rstrip("/") + "/")
+    except RuntimeError:  # 要求が紐付いていない例外
+        return True
+
+
 def _start_control_api(
     sensor: SensorClient,
     audit: AuditLog,
@@ -331,6 +340,7 @@ def _start_control_api(
     control_api_cfg: dict,
     config_path: Path,
     model_catalog: ModelCatalog,
+    on_denied: Callable[[str], None] | None = None,
 ) -> None:
     """GUI向け制御APIをバックグラウンドスレッドで起動する。ポーリングループ本体は
     このスレッドとは独立して動き続ける(GUIが無くても/落ちていてもエージェントは動作する)。
@@ -338,7 +348,7 @@ def _start_control_api(
     import uvicorn
 
     token = generate_and_write_token()
-    app = build_app(sensor, audit, pending_queue, status, token, config_path, model_catalog)
+    app = build_app(sensor, audit, pending_queue, status, token, config_path, model_catalog, on_denied)
     host = control_api_cfg.get("host", "127.0.0.1")
     port = control_api_cfg.get("port", 8766)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
@@ -355,7 +365,9 @@ def main() -> None:
     args = parser.parse_args()
 
     load_dotenv(BASE_DIR / ".env")
-    if not os.environ.get("OPENROUTER_API_KEY"):
+    config = load_config(args.config)
+    use_huginn = config["llm"].get("backend", "openrouter") == "huginn"
+    if not use_huginn and not os.environ.get("OPENROUTER_API_KEY"):
         print(
             "OPENROUTER_API_KEY が設定されていません。\n"
             f"{BASE_DIR / '.env.example'} を参考に {BASE_DIR / '.env'} を作成し、"
@@ -365,23 +377,38 @@ def main() -> None:
         )
         sys.exit(1)
 
-    config = load_config(args.config)
-    system_prompt = load_system_prompt()
     model_catalog = build_model_catalog(config)
-
-    try:
-        model_id = resolve_model(config, model_catalog)
-    except ModelResolutionError as e:
-        print(str(e), file=sys.stderr)
-        sys.exit(1)
-    print(f"使用するAIモデル: {model_id} (provider={config['llm'].get('provider')}, series={config['llm'].get('series')})")
+    if use_huginn:
+        model_id = "Huginn(ローカル)"
+        print("判定役: Huginn(ローカルのモデル。対応は常に人間の承認待ち)")
+    else:
+        system_prompt = load_system_prompt()
+        try:
+            model_id = resolve_model(config, model_catalog)
+        except ModelResolutionError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+        print(f"使用するAIモデル: {model_id} (provider={config['llm'].get('provider')}, series={config['llm'].get('series')})")
 
     sensor = SensorClient(config["sensor"]["base_url"], timeout=config["sensor"]["request_timeout_seconds"])
-    llm = OpenRouterClient(config["llm"]["base_url"], model_id, config["llm"].get("temperature", 0.1))
+    llm = None if use_huginn else OpenRouterClient(
+        config["llm"]["base_url"], model_id, config["llm"].get("temperature", 0.1)
+    )
     audit = AuditLog(config["audit"]["log_path"])
 
     control_api_cfg = config.get("control_api", {})
     pending_queue = PendingQueue(str(BASE_DIR / control_api_cfg.get("pending_queue_path", "./pending_approvals.json")))
+    reviewer = None
+    if use_huginn:
+        h = config.get("huginn", {})
+        store = ReviewStore(
+            str(BASE_DIR / h.get("reviews_path", "./huginn_reviews.json")), ttl_days=h.get("review_ttl_days", 30)
+        )
+        reviewer = HuginnReviewer(
+            HuginnJudge(h.get("project_dir", "~/projects/huginn"), timeout=h.get("timeout_seconds", 600)),
+            store, audit, pending_queue,
+            batch_size=h.get("batch_size", 4), max_batches_per_hour=h.get("max_batches_per_hour", 6),
+        )
     status = SharedStatus()
     status.update(
         provider=config["llm"].get("provider"),
@@ -394,7 +421,8 @@ def main() -> None:
     # GUI(Tauriアプリ)向けの制御API。--once(デバッグ用の単発実行)では起動しない。
     if control_api_cfg.get("enabled", True) and not args.once:
         _start_control_api(
-            sensor, audit, pending_queue, status, control_api_cfg, Path(args.config), model_catalog
+            sensor, audit, pending_queue, status, control_api_cfg, Path(args.config), model_catalog,
+            on_denied=reviewer.store.dismiss if reviewer else None,
         )
 
     try:
@@ -402,8 +430,8 @@ def main() -> None:
             # 毎サイクル、モデルカタログの自動更新をチェックする。
             # refresh_interval_hours 以内ならネットワークアクセスは発生せずキャッシュを使うだけなので軽量。
             try:
-                new_model_id = resolve_model(config, model_catalog)
-                if new_model_id != llm.model:
+                new_model_id = model_id if use_huginn else resolve_model(config, model_catalog)
+                if llm is not None and new_model_id != llm.model:
                     print(f"[モデル更新] {llm.model} -> {new_model_id}")
                     llm.update_model(new_model_id)
                     status.update(model_id=new_model_id)
@@ -415,7 +443,10 @@ def main() -> None:
             # control_apiまで一緒に死に、GUIが「接続できません」になり状況確認も復旧操作も
             # できなくなる。エージェントは生き続け、次のサイクルで再試行する。
             try:
-                snapshot_id = run_cycle(sensor, llm, audit, config, system_prompt, pending_queue)
+                if reviewer is not None:
+                    snapshot_id = reviewer.run_cycle(sensor, config)
+                else:
+                    snapshot_id = run_cycle(sensor, llm, audit, config, system_prompt, pending_queue)
                 status.update(
                     last_snapshot_id=snapshot_id,
                     last_cycle_at=datetime.now(timezone.utc).isoformat(),
@@ -424,7 +455,14 @@ def main() -> None:
             except httpx.HTTPError as e:
                 if args.once:
                     raise
-                audit.sensor_unreachable(f"{type(e).__name__}: {e}")
+                detail = f"{type(e).__name__}: {e}"
+                if not _is_sensor_error(e, config["sensor"]["base_url"]):
+                    # 判定役の失敗をセンサーの故障として記録しない(429が続いた際、原因に気づけなかった)。
+                    audit.llm_unavailable(detail)
+                    print(f"[警告] AIモデルから応答を得られませんでした: {detail}", file=sys.stderr)
+                    time.sleep(config["polling"]["interval_seconds"])
+                    continue
+                audit.sensor_unreachable(detail)
                 print(
                     f"[警告] センサー(Layer1)との通信に失敗しました: {type(e).__name__}: {e}\n"
                     "Layer1(ai-edr-sensor.service)が起動しているか確認してください。"
@@ -436,7 +474,8 @@ def main() -> None:
             time.sleep(config["polling"]["interval_seconds"])
     finally:
         sensor.close()
-        llm.close()
+        if llm is not None:
+            llm.close()
 
 
 if __name__ == "__main__":

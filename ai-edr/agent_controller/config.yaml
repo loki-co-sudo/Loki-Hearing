@@ -7,6 +7,7 @@ sensor:
   base_url: http://127.0.0.1:8765
   request_timeout_seconds: 15
 llm:
+  backend: huginn
   base_url: https://openrouter.ai/api/v1
   provider: google
   series: gemma-4
@@ -14,6 +15,12 @@ llm:
   temperature: 0.1
   max_tool_iterations: 8
   max_output_retries: 2
+huginn:
+  project_dir: ~/projects/huginn
+  timeout_seconds: 600
+  batch_size: 4
+  max_batches_per_hour: 6
+  review_ttl_days: 30
 model_catalog:
   refresh_interval_hours: 24
   cache_path: ./model_catalog_cache.json

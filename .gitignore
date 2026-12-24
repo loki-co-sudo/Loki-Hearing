@@ -17,6 +17,8 @@ __pycache__/
 /ai-edr/agent_controller/model_catalog_cache.last_good.json
 /ai-edr/agent_controller/ai_edr_audit.log.jsonl
 /ai-edr/agent_controller/pending_approvals.json
+/ai-edr/agent_controller/huginn_reviews.json
+/ai-edr/agent_controller/huginn_reviews.tmp
 /ai-edr/tests/_tmp_*.json
 /ai-edr/tests/_tmp_*.jsonl
 

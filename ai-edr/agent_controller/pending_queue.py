@@ -32,7 +32,7 @@ class PendingQueue:
     def _write(self, items: list[dict]) -> None:
         self.path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def add(self, action: dict, reason: str, snapshot_id: str) -> str:
+    def add(self, action: dict, reason: str, snapshot_id: str, review_key: str | None = None) -> str:
         with self._lock:
             items = self._read()
             entry_id = uuid.uuid4().hex[:12]
@@ -43,6 +43,7 @@ class PendingQueue:
                     "reason": reason,
                     "snapshot_id": snapshot_id,
                     "created_at": datetime.now(timezone.utc).isoformat(),
+                    **({"review_key": review_key} if review_key else {}),
                 }
             )
             self._write(items)

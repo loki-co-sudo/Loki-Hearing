@@ -54,6 +54,20 @@ class AuditLog:
         """Layer1(センサー)との通信失敗。サイクルはスキップされ、次の周期で再試行される。"""
         self._write("sensor_unreachable", {"detail": detail})
 
+    def llm_unavailable(self, detail: str) -> None:
+        """判定役(OpenRouter/Huginn)から応答を得られなかった。センサーは動いている。"""
+        self._write("llm_unavailable", {"detail": detail})
+
+    def huginn_judgment(self, target: str, judgment: dict, model: str | None) -> None:
+        """Huginnの判定。未確認の仮説であり、これだけでは何も実行されない。"""
+        self._write(
+            "huginn_judgment",
+            {"target": target, "model": model, **{k: judgment.get(k) for k in ("verdict", "confidence", "reason")}},
+        )
+
+    def huginn_batch(self, sent: int, judged: int, waiting: int, seconds: float) -> None:
+        self._write("huginn_batch", {"sent": sent, "judged": judged, "waiting": waiting, "seconds": seconds})
+
     def quarantine_restored(self, quarantine_id: str, result: dict) -> None:
         """GUI経由で人間が隔離済みファイルを元の場所へ復元した。"""
         self._write("quarantine_restored", {"quarantine_id": quarantine_id, "result": result})

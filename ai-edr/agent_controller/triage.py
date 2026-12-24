@@ -9,6 +9,7 @@ LLMは「ここでフィルタされずに残った所見(digest)」だけを見
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -62,7 +63,20 @@ EXPECTED_PARENTS = {
 # OS非依存の「システムディレクトリ」判定。image_pathの形状(先頭が`/`か`X:\`/`X:/`か)で
 # WindowsパスかLinuxパスかを判別し、対応するプレフィックス群と比較する。
 _WINDOWS_SYSTEM_DIR_PREFIXES = ("\\windows\\system32\\", "\\windows\\syswow64\\")
-_LINUX_SYSTEM_DIR_PREFIXES = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/")
+_LINUX_SYSTEM_DIR_PREFIXES = (
+    "/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/", "/usr/libexec/", "/usr/share/", "/opt/",
+)
+_DELETED_SUFFIX = " (deleted)"
+
+# Linuxで正規のシェルやインタプリタを悪用する典型的なコマンドライン。パッケージの正規バイナリや
+# 信頼済みパスでも、これに一致するプロセスは除外しない。
+_LINUX_ABUSE_PATTERNS = tuple(re.compile(pattern, re.DOTALL) for pattern in (
+    r"/dev/(tcp|udp)/\S",
+    r"stratum\+(tcp|ssl)://",
+    r"\bn(c|cat)\b[^|;]*\s-e\b",
+    r"\b(curl|wget)\b[^;]*\|\s*(sudo\s+)?(ba|da|z)?sh\b",
+    r"socket\.socket\(.*(dup2|subprocess|pty)",
+))
 
 # triageの除外条件が受け入れる署名ステータス。Windowsは発行元がMicrosoftと判定できたもの、
 # Linuxはdpkg所有(TrustedOther)であることをシステムディレクトリ配下という条件と併用する。
@@ -124,6 +138,25 @@ def _is_trusted_system_binary(p: ProcessInfo) -> bool:
     return any(prefix in lower_path for prefix in _WINDOWS_SYSTEM_DIR_PREFIXES)
 
 
+def _is_updated_system_binary(p: ProcessInfo, stat_fn=os.stat) -> bool:
+    """パッケージの更新で実行中のファイルが置き換わったプロセスか(Linux)。
+
+    更新後も古い実体で動き続けるプロセスのパスは`<パス> (deleted)`になり、センサーは所有パッケージを
+    照合できずUnsignedと報告する。同じパスに、rootだけが書き換えられるrootのファイルがある場合に限り、
+    更新によるものとみなす。
+    """
+    if not p.image_path.endswith(_DELETED_SUFFIX):
+        return False
+    path = p.image_path[: -len(_DELETED_SUFFIX)]
+    if not path.startswith(_LINUX_SYSTEM_DIR_PREFIXES) or ".." in path:
+        return False
+    try:
+        st = stat_fn(path)
+    except OSError:
+        return False
+    return st.st_uid == 0 and not st.st_mode & 0o022
+
+
 def _is_trusted_path(p: ProcessInfo, substrings: list[str]) -> bool:
     """ユーザーが明示的に許可したパス断片(config.yamlのtriage.trusted_path_substrings)に
     image_pathが一致するプロセスをlow-riskとして除外する。
@@ -179,6 +212,16 @@ def _check_command_line(p: ProcessInfo, patterns: list[str]) -> list[str]:
     return [f"suspicious command_line pattern matched: {pat}" for pat in matched]
 
 
+def _check_linux_abuse(p: ProcessInfo) -> list[str]:
+    if not p.image_path.startswith("/"):
+        return []
+    return [
+        f"suspicious command_line pattern matched: {pattern.pattern}"
+        for pattern in _LINUX_ABUSE_PATTERNS
+        if pattern.search(p.command_line)
+    ]
+
+
 def _vt_lookup(sha256: str, api_key: str) -> tuple[int | None, bool]:
     """VirusTotal Public API (無料枠) でハッシュ評価を取得する。
     戻り値は (malicious_count, rate_limited)。未設定/エラー時は (None, False)、
@@ -229,15 +272,18 @@ def build_digest(
             low_risk_count += 1
             continue
 
-        if trust_signed and _is_trusted_system_binary(p):
+        trusted = (
+            (trust_signed and (_is_trusted_system_binary(p) or _is_updated_system_binary(p)))
+            or _is_trusted_path(p, trusted_path_substrings)
+        )
+        abuse = _check_linux_abuse(p)
+        if trusted and not abuse:
             low_risk_count += 1
             continue
 
-        if _is_trusted_path(p, trusted_path_substrings):
-            low_risk_count += 1
-            continue
-
-        reasons = _check_signature(p) + _check_parent_child_anomaly(p, by_pid) + _check_command_line(p, patterns)
+        reasons = (
+            _check_signature(p) + _check_parent_child_anomaly(p, by_pid) + _check_command_line(p, patterns) + abuse
+        )
         vt_count = None
         # VT照会は「決定論シグナルで既に疑わしいと分かっているもの」だけに限定し、
         # 1サイクルあたりの照会数にも上限を設ける(VT Public APIの4req/分制限対策)。
@@ -267,7 +313,9 @@ def build_digest(
         # 起きた(P0-1)。parent-child異常・command_lineパターン一致・VT検知のような
         # 「行動based」の根拠が1つも無い場合だけをweak_evidenceとして記録し、
         # main.py側でquarantine_file等の自動実行を止める材料にする。
-        if all(r == GENERIC_PROCESS_REASON or r.startswith("signature_status=") for r in reasons):
+        # 正規のバイナリがコマンドラインだけで一致した場合も、文字列を含むだけの無害な実行があり得るため
+        # 自動実行はさせない。
+        if trusted or all(r == GENERIC_PROCESS_REASON or r.startswith("signature_status=") for r in reasons):
             weak_evidence_pids.add(p.pid)
             weak_evidence_image_paths.add(p.image_path.lower())
 

@@ -92,6 +92,7 @@ def build_app(
     token: str,
     config_path: Path,
     model_catalog: ModelCatalog,
+    on_denied: Callable[[str], None] | None = None,
 ) -> FastAPI:
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         if authorization != f"Bearer {token}":
@@ -122,10 +123,17 @@ def build_app(
 
     @app.post("/pending/{entry_id}/approve", response_model=ApproveDenyResponse)
     def approve(entry_id: str) -> ApproveDenyResponse:
+        # Layer1は直近20回分のスナップショットしか保持しない(30秒間隔なら約10分)ため、提案時のIDでは
+        # 時間が経った承認が必ず失敗する。承認の時点で取り直し、対象が今も同じかをLayer1に照合させる。
+        # 取得に失敗した場合は、承認待ちを残したままエラーを返す。
+        try:
+            snapshot_id = sensor.get_snapshot().snapshot_id
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Layer1との通信に失敗しました: {e}") from e
         entry = pending_queue.pop(entry_id)
         if entry is None:
             raise HTTPException(status_code=404, detail="pending action not found")
-        result = sensor.execute(entry["action"], entry["snapshot_id"], entry["reason"])
+        result = sensor.execute(entry["action"], snapshot_id, entry["reason"])
         audit.action_executed(entry["action"], result.model_dump())
         audit.pending_resolved(entry["action"], "approved", result.message)
         return ApproveDenyResponse(ok=result.ok, message=result.message)
@@ -136,6 +144,8 @@ def build_app(
         if entry is None:
             raise HTTPException(status_code=404, detail="pending action not found")
         audit.pending_resolved(entry["action"], "denied", "denied via GUI")
+        if on_denied is not None and entry.get("review_key"):
+            on_denied(entry["review_key"])
         return ApproveDenyResponse(ok=True, message=f"denied: {entry['action'].get('action')}")
 
     @app.get("/sensor/quarantine")

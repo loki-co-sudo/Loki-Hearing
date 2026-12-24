@@ -141,15 +141,25 @@ class ControlApiTest(unittest.TestCase):
             {"action": "kill_tree", "pid": 123, "image_path": "/tmp/evil"}, "confirmed malicious", "snap-42"
         )
 
+        # Layer1は古いスナップショットを破棄するため、提案時ではなく承認時のもので照合する。
+        self.sensor.get_snapshot.return_value.snapshot_id = "snap-now"
         resp = self.client.post(f"/pending/{entry_id}/approve", headers=self.auth_headers)
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json()["ok"])
 
         self.sensor.execute.assert_called_once_with(
-            {"action": "kill_tree", "pid": 123, "image_path": "/tmp/evil"}, "snap-42", "confirmed malicious"
+            {"action": "kill_tree", "pid": 123, "image_path": "/tmp/evil"}, "snap-now", "confirmed malicious"
         )
         self.assertEqual(self.queue.list(), [])
         self.assertIn("pending_resolved", self.audit_path.read_text(encoding="utf-8"))
+
+    def test_approve_keeps_the_entry_when_the_sensor_is_down(self):
+        entry_id = self.queue.add({"action": "kill_tree", "pid": 123, "image_path": "/tmp/evil"}, "r", "snap-42")
+        self.sensor.get_snapshot.side_effect = RuntimeError("down")
+        resp = self.client.post(f"/pending/{entry_id}/approve", headers=self.auth_headers)
+        self.assertEqual(resp.status_code, 502)
+        self.sensor.execute.assert_not_called()
+        self.assertEqual(len(self.queue.list()), 1)
 
     def test_deny_clears_queue_without_calling_sensor(self):
         entry_id = self.queue.add({"action": "quarantine_file", "path": "/tmp/evil"}, "false positive?", "snap-7")

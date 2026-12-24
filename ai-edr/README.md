@@ -108,7 +108,10 @@ CrowdStrike Falcon、SentinelOne、Microsoft Defender for Endpoint、Carbon Blac
   ネットワーク接続・セキュリティイベントログを収集し、署名検証やハッシュ評価で機械的に一次選別した上で
   LLMに「疑わしい所見」だけを渡す。署名済み(Windows: Microsoft/その他正規発行元、Linux: dpkg等
   パッケージ管理下)かつシステムディレクトリ配下のプロセスは、この時点でLLMに送らず除外する
-  (`low_risk_process_count_excluded`)。プロセスのコマンドライン(Linux: `/proc/[pid]/cmdline`)にも
+  (`low_risk_process_count_excluded`)。ただしLinuxでは、正規の`bash`や`python3`でも、コマンドラインが
+  外部へのシェル接続・ダウンロードして即実行・マイニング等の典型に一致すれば除外しない(自動実行の根拠にはしない)。
+  パッケージ更新で置き換わった実行中のファイル(`<パス> (deleted)`)は、同じパスにrootだけが書き換えられる
+  ファイルがあれば、更新によるものとして除外する。プロセスのコマンドライン(Linux: `/proc/[pid]/cmdline`)にも
   難読化パターンの検知を適用し、digestに含める件数にも上限を設けている。
 - system_prompt(LLMへの指示文)はWindows/Linux両対応の内容になっており、実行時に検知したOS種別を
   動的に追記する(`main.py::detected_os_label`)。また、tool呼び出しの`reason`と
@@ -156,9 +159,11 @@ CrowdStrike Falcon、SentinelOne、Microsoft Defender for Endpoint、Carbon Blac
   npmでグローバルインストールしたCLI等)の大半が「未署名」というだけで該当してしまうため、
   署名の有無単体は破壊的操作の根拠として弱すぎる、という実際の誤検疫事故を踏まえた対策。
 - Layer2はセンサー(Layer1)と通信できなくてもクラッシュせず動き続ける。通信失敗は監査ログに
-  `sensor_unreachable`として記録し、次のポーリング周期で自動的に再試行する。これによりLayer1停止中でも
+  `sensor_unreachable`として記録し(AI側の失敗は`llm_unavailable`として区別する)、次のポーリング周期で自動的に再試行する。これによりLayer1停止中でも
   GUI向け制御APIは生きており、GUIから状態確認・設定変更ができる(以前はLayer1停止中にLayer2が
   クラッシュループになり、GUIが「接続できません」になった)。
+- 承認の時点でスナップショットを取り直して対象を照合する。Layer1は直近20回分(約10分)しか保持しないため、
+  以前は時間が経ってからの承認が必ず失敗していた。
 - LLMが指定したPID/パスは、実行直前に直近のスナップショットと再照合される
   (間接的プロンプトインジェクション対策)。
 - 破壊的操作には自動バックアップ(Windows: レジストリ値のエクスポート、Linux: 該当ファイル/行の
@@ -446,7 +451,30 @@ cd ai-edr/gui
   (XFCE/Thunar等)では通常この処理は不要だが、実行しても害はない。
 - 取り消す場合: `rm "$(xdg-user-dir DESKTOP)/ai-edr-gui.desktop"`
 
+## 判定役をHuginn(同じPCの中のAI)にする
+
+`config.yaml`の`llm.backend`を`huginn`にすると、OpenRouterの代わりに、同じPCで動く
+Huginn(`~/projects/huginn`、Ollamaを使用)が判定する。プロセスの情報を外部のAIサービスへ送らず、
+料金も無料枠の混雑による停止も無い(VirusTotalへのハッシュ照会は`triage.enable_virustotal_lookup`のとおり)。
+OpenRouterのAPIキーは、このモードの判定には使わない。
+
+CPUで動く小さいモデルは1回の判定に1〜2分かかるため、OpenRouterのときとは動きを変えている(`huginn_backend.py`):
+
+- 同じ実行ファイルのプロセスを1件にまとめ、**まだ判定していないものだけ**を最大4件ずつ判定する。結果は
+  `huginn_reviews.json`に保存して30日間使い回し、実行ファイルのハッシュや検知理由が変わればやり直す。
+- 永続化設定は、初回に見つけたものを基準として記録し、その後に**増えた・変わった**ものだけを判定する。
+  初回より前から仕込まれていたものは、コマンドの怪しいパターンに一致しない限り見つけられない。
+- 判定は1時間に6回まで(具体的な兆候がある項目は30回まで)。
+- **自動では何も実行しない**。`suspicious`・`malicious`は、`autonomy_level`が`full_auto`でも
+  人間の承認待ちに入る(`observe`なら記録だけ)。却下した項目は、判定の期限まで再び出さない。
+- 判定中(1〜2分)は次のスナップショットを取らない。その間に始まって終わったプロセスは見逃す。
+
+監査ログには`huginn_judgment`(判定と理由)、`huginn_batch`(件数・所要時間)、`llm_unavailable`(AIが応答しない)が残る。
+設定項目は`config.example.yaml`の`huginn`節を参照。
+
 ## 使用するAIモデルの選び方・自動更新の仕組み
+
+(この章は`llm.backend: openrouter`のときの説明)
 
 `agent_controller/setup_wizard.py`(`setup.bat`/`setup.sh`から自動実行)を実行すると:
 
